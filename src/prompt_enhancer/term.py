@@ -213,22 +213,19 @@ def relative_time(iso_ts, now=None):
 
 # ── Charts ─────────────────────────────────────────────────────────
 
-def score_bar(value, max_value=5, width=None, use_ascii=False,
-              color_by_value=True):
+def score_bar(value, max_value=5, width=None, use_ascii=False):
     """Segmented meter for a bounded score: ▰▰▰▰▱ (or ####- in ASCII).
 
-    Colors green/yellow/red by fill ratio unless color_by_value is False.
-    Non-numeric values render an empty dim bar.
+    Colored green/yellow/red by fill ratio. Non-numeric values render an
+    empty dim bar.
     """
     width = width or max_value
     filled_ch, empty_ch = ("#", "-") if use_ascii else ("▰", "▱")
-    if not isinstance(value, (int, float)):
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
         return colorize(empty_ch * width, "dim")
     ratio = max(0.0, min(value / max_value, 1.0)) if max_value else 0.0
     filled = round(ratio * width)
     color = "green" if ratio >= 0.8 else ("yellow" if ratio >= 0.5 else "red")
-    if not color_by_value:
-        color = "cyan"
     return colorize(filled_ch * filled, color) + colorize(empty_ch * (width - filled), "dim")
 
 

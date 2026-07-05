@@ -69,6 +69,7 @@ def render_prompt(markdown_text, agent=None, duration_ms=None):
     # Parse sections
     current_section = None
     section_lines = []
+    saw_section = False
 
     for line in lines:
         stripped = line.strip()
@@ -89,6 +90,7 @@ def render_prompt(markdown_text, agent=None, duration_ms=None):
 
             section_name = stripped[3:].strip().upper()
             current_section = section_name
+            saw_section = True
 
             # Print section header
             color = SECTION_COLORS.get(_section_key(section_name), "white")
@@ -103,6 +105,13 @@ def render_prompt(markdown_text, agent=None, duration_ms=None):
     # Flush last section
     if current_section and section_lines:
         _flush_section(current_section, section_lines, width)
+
+    # No "## " sections at all (agent output that ignores markdown headers):
+    # render the raw text rather than silently dropping the whole document.
+    if not saw_section:
+        for line in lines:
+            if not line.strip().startswith("# "):
+                print(f"  {c(_style_inline(line), 'white')}")
 
     # Footer — only advertise keys the viewer actually handles.
     print()

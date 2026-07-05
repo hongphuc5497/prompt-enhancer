@@ -63,6 +63,10 @@ IGNORE_DIRS = {".git", "node_modules", ".venv", "venv", "env", "__pycache__",
 SENSITIVE_EXACT = {"id_rsa", "id_ed25519", "id_dsa", "id_ecdsa"}
 SENSITIVE_SUFFIXES = (".pem", ".key", ".p12", ".pfx")
 
+# Context discovery never descends deeper than this — agent configs live near
+# the root, and unbounded walks stall `pe persona` on monorepos/network mounts.
+CONTEXT_WALK_MAX_DEPTH = 6
+
 
 def load_config():
     env_file = Path.home() / ".prompt-enhancer.env"
@@ -101,21 +105,33 @@ def collect_context(project_dir, max_content=2000):
     context_parts = []
 
     # Context files (AGENTS.md, CLAUDE.md, etc.) — recursive but pruned;
-    # the shallowest match for each pattern wins.
+    # the shallowest match for each pattern wins. Hidden dirs are skipped
+    # (except .github, which holds copilot-instructions.md) so agent-tooling
+    # trees like .claude/ or .agents/ never leak nested configs into prompts.
     wanted = {Path(p).name for p in CONTEXT_PATTERNS}
     found = {}  # basename -> (depth, Path)
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d not in IGNORE_DIRS]
         depth = len(Path(dirpath).relative_to(root).parts)
+        if depth >= CONTEXT_WALK_MAX_DEPTH:
+            dirnames[:] = []
+        else:
+            dirnames[:] = [d for d in dirnames if d not in IGNORE_DIRS
+                           and (not d.startswith(".") or d == ".github")]
         for fn in filenames:
             if fn in wanted and not _is_sensitive(fn):
                 prev = found.get(fn)
                 if prev is None or depth < prev[0]:
                     found[fn] = (depth, Path(dirpath) / fn)
+        if len(found) == len(wanted) and all(d == 0 for d, _ in found.values()):
+            break  # every pattern already matched at the root — can't improve
 
     for pattern in CONTEXT_PATTERNS:  # stable, documented order
         entry = found.get(Path(pattern).name)
         if not entry:
+            continue
+        # Never follow symlinks out of the project — a committed symlink named
+        # CLAUDE.md pointing at ~/.aws/credentials must not reach the LLM.
+        if entry[1].is_symlink():
             continue
         try:
             content = entry[1].read_text()
@@ -128,7 +144,7 @@ def collect_context(project_dir, max_content=2000):
     # Stack signals (package.json, Cargo.toml, etc.) — project root only.
     for signal in STACK_SIGNALS:
         path = root / signal
-        if path.exists() and not _is_sensitive(path.name):
+        if path.exists() and not path.is_symlink() and not _is_sensitive(path.name):
             try:
                 content = path.read_text()
             except (PermissionError, OSError, UnicodeDecodeError):
@@ -202,9 +218,13 @@ def call_llm(prompt, config, model=None, max_tokens=4096, temperature=0.7,
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 result = json.loads(resp.read().decode())
-            if "choices" not in result or not result["choices"]:
+            try:
+                content = result["choices"][0]["message"]["content"]
+            except (KeyError, IndexError, TypeError):
                 raise LLMError(f"Unexpected API response: {json.dumps(result)[:200]}")
-            return result["choices"][0]["message"]["content"]
+            if content is None:
+                raise LLMError(f"Unexpected API response: {json.dumps(result)[:200]}")
+            return content
         except urllib.error.HTTPError as e:
             try:
                 detail = e.read().decode(errors="replace")[:500]
@@ -254,11 +274,15 @@ def store_init():
 
 def _ensure_store_dir():
     """Create the store dir/file with owner-only permissions — records
-    contain prompt content, which may include project details."""
+    contain prompt content, which may include project details. The file is
+    pre-created 0600 so an append never creates it with the looser umask
+    default."""
     STORE_DIR.mkdir(parents=True, exist_ok=True)
     try:
         STORE_DIR.chmod(0o700)
-        if STORE_FILE.exists():
+        if not STORE_FILE.exists():
+            STORE_FILE.touch(mode=0o600)
+        else:
             STORE_FILE.chmod(0o600)
     except OSError:
         pass  # non-POSIX filesystems
@@ -292,34 +316,55 @@ def store_save(seed, enhanced, agent=None, project=None, profile=None, benchmark
     }
     with open(STORE_FILE, "a") as f:
         f.write(json.dumps(record, ensure_ascii=False) + "\n")
-    try:
-        STORE_FILE.chmod(0o600)
-    except OSError:
-        pass
     return record["id"]
 
 
 def store_read():
+    """All parseable records. Non-dict JSON lines (a hand-edited or corrupt
+    store) are skipped rather than crashing every store command."""
     if not STORE_FILE.exists():
         return []
     records = []
     for line in STORE_FILE.read_text().strip().splitlines():
         if line.strip():
             try:
-                records.append(json.loads(line))
+                record = json.loads(line)
             except json.JSONDecodeError:
-                pass
+                continue
+            if isinstance(record, dict):
+                records.append(record)
     return records
 
 
 def store_delete(record_id):
-    records = store_read()
-    before = len(records)
-    records = [r for r in records if r.get("id") != record_id]
-    after = len(records)
-    if before == after:
+    """Delete one record by id. Operates on raw lines so unparseable lines
+    survive, and replaces the file atomically so a crash can't destroy it."""
+    if not STORE_FILE.exists():
         return False
-    STORE_FILE.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in records) + "\n")
+    kept, deleted = [], False
+    for line in STORE_FILE.read_text().splitlines():
+        if line.strip():
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                kept.append(line)
+                continue
+            if isinstance(record, dict) and record.get("id") == record_id:
+                deleted = True
+                continue
+        kept.append(line)
+    if not deleted:
+        return False
+    import tempfile
+    fd, tmp_path = tempfile.mkstemp(dir=STORE_DIR, prefix=".store-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write("\n".join(kept) + ("\n" if kept else ""))
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, STORE_FILE)
+    except OSError:
+        os.unlink(tmp_path)
+        raise
     return True
 
 
@@ -435,20 +480,24 @@ def benchmark_score(prompt_text, config, judge_via=None, judge_model=None):
     else:
         result = call_llm(judge_prompt, config, model=judge_model, temperature=0.3)
     cleaned = result.strip()
-    if cleaned.startswith("```"):
-        cleaned = cleaned.split("\n", 1)[1]
-        if cleaned.endswith("```"):
-            cleaned = cleaned[:-3]
-    # Some agent CLIs wrap output in extra prose — extract first JSON object.
+    # Judges wrap output in fences and prose in every shape imaginable —
+    # extract the outermost JSON object rather than parsing fence syntax.
     if not cleaned.startswith("{"):
         start = cleaned.find("{")
         end = cleaned.rfind("}")
         if start != -1 and end > start:
             cleaned = cleaned[start:end + 1]
+    elif cleaned.endswith("```"):
+        end = cleaned.rfind("}")
+        if end != -1:
+            cleaned = cleaned[:end + 1]
     try:
-        return json.loads(cleaned)
+        scores = json.loads(cleaned)
     except json.JSONDecodeError:
         raise LLMError(f"Judge returned unparseable output (expected JSON rubric): {result.strip()[:200]}")
+    if not isinstance(scores, dict):
+        raise LLMError(f"Judge returned {type(scores).__name__} instead of a rubric object: {result.strip()[:200]}")
+    return scores
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -483,15 +532,8 @@ def cmd_persona(args):
             enhanced = persona(seed, config, workspace, profile, concise)
     duration_ms = int((time.time() - t0) * 1000)
 
-    # Output: rich viewer or raw
-    if getattr(args, 'json', False):
-        print(json.dumps({"status": "ok", "seed": seed[:200], "enhanced": enhanced, "via": via, "duration_ms": duration_ms}, ensure_ascii=False))
-    elif getattr(args, 'raw', False) or not sys.stdout.isatty():
-        print(enhanced)
-    else:
-        view.render_prompt(enhanced, agent=via, duration_ms=duration_ms)
-
-    # Save to store
+    # Save and copy BEFORE the interactive viewer — the viewer blocks on a
+    # keypress, and a closed terminal there must not lose the enhancement.
     if not getattr(args, 'no_store', False):
         store_init()
         store_save(seed, enhanced, generator=(via or "api"), project=project,
@@ -499,12 +541,19 @@ def cmd_persona(args):
         if not getattr(args, 'json', False) and not getattr(args, 'raw', False):
             view.log_progress("Saved to store")
 
-    # Copy to clipboard
     if getattr(args, 'copy', False):
         if copy_to_clipboard(enhanced):
             print("[Copied to clipboard]", file=sys.stderr)
         else:
             print("[Clipboard unavailable — install xclip/wl-clipboard on Linux]", file=sys.stderr)
+
+    # Output: rich viewer or raw
+    if getattr(args, 'json', False):
+        print(json.dumps({"status": "ok", "seed": seed[:200], "enhanced": enhanced, "via": via, "duration_ms": duration_ms}, ensure_ascii=False))
+    elif getattr(args, 'raw', False) or not sys.stdout.isatty():
+        print(enhanced)
+    else:
+        view.render_prompt(enhanced, agent=via, duration_ms=duration_ms)
 
 
 def cmd_enhance_task(args):
@@ -532,6 +581,15 @@ def cmd_enhance_task(args):
             enhanced = enhance_task(seed, config, workspace)
     duration_ms = int((time.time() - t0) * 1000)
 
+    # Save and copy before the blocking interactive viewer (see cmd_persona).
+    if not getattr(args, 'no_store', False):
+        store_init()
+        store_save(seed, enhanced, generator=(via or "api"), project=project, duration_ms=duration_ms)
+
+    if getattr(args, 'copy', False):
+        if copy_to_clipboard(enhanced):
+            print("[Copied to clipboard]", file=sys.stderr)
+
     # Output
     if getattr(args, 'json', False):
         print(json.dumps({"status": "ok", "seed": seed[:200], "enhanced": enhanced, "via": via, "duration_ms": duration_ms}, ensure_ascii=False))
@@ -539,16 +597,6 @@ def cmd_enhance_task(args):
         print(enhanced)
     else:
         view.render_prompt(enhanced, agent=via, duration_ms=duration_ms)
-
-    # Save
-    if not getattr(args, 'no_store', False):
-        store_init()
-        store_save(seed, enhanced, generator=(via or "api"), project=project, duration_ms=duration_ms)
-
-    # Clipboard
-    if getattr(args, 'copy', False):
-        if copy_to_clipboard(enhanced):
-            print("[Copied to clipboard]", file=sys.stderr)
 
 
 def cmd_install(args):
@@ -560,18 +608,18 @@ def cmd_install(args):
 
     profile = getattr(args, 'profile', None)
     project = getattr(args, 'project', str(Path.cwd()))
+    workspace = collect_context(project) if not getattr(args, 'no_context', False) else ""
 
     from . import view
     t0 = time.time()
     if via:
         from . import agents as agent_mod
         with view.Spinner(f"Enhancing via {via}"):
-            enhanced = agent_mod.enhance(seed, via_agent=via)
+            enhanced = agent_mod.enhance(seed, via_agent=via, workspace_context=workspace)
     else:
         config = load_config()
         if not config["api_key"]:
             die("LLM_API_KEY not set. Run 'pe init' to configure, or use --via <agent>.")
-        workspace = collect_context(project) if not getattr(args, 'no_context', False) else ""
         with view.Spinner(f"Enhancing with {config['model']}"):
             enhanced = persona(seed, config, workspace, profile)
     duration_ms = int((time.time() - t0) * 1000)
@@ -610,9 +658,13 @@ def cmd_install(args):
             print(f"{term.status_icon('ok')} {target} ({len(enhanced)} chars) — {cfg['desc']}")
             continue
 
-        # Safe write: backup + overwrite
+        # Safe write: backup + overwrite. Never clobber an earlier backup —
+        # the first .bak holds the user's original, pre-pe content.
         if target.exists():
             backup = target.with_suffix(target.suffix + ".bak")
+            if backup.exists():
+                backup = target.with_suffix(
+                    target.suffix + f".{time.strftime('%Y%m%d-%H%M%S')}.bak")
             shutil.copy2(target, backup)
             print(f"{term.status_icon('skip')} Backed up to {backup}", file=sys.stderr)
 
@@ -646,13 +698,13 @@ def cmd_benchmark(args):
     if args.enhance:
         seed = args.enhance
         project = getattr(args, 'project', str(Path.cwd()))
+        workspace = collect_context(project) if not getattr(args, 'no_context', False) else ""
         t0 = time.time()
         if via:
             from . import agents as agent_mod
             with view.Spinner(f"Enhancing via {via}"):
-                enhanced = agent_mod.enhance(seed, via_agent=via)
+                enhanced = agent_mod.enhance(seed, via_agent=via, workspace_context=workspace)
         else:
-            workspace = collect_context(project) if not getattr(args, 'no_context', False) else ""
             with view.Spinner(f"Enhancing with {config['model']}"):
                 enhanced = persona(seed, config, workspace)
         duration_ms = int((time.time() - t0) * 1000)
@@ -671,12 +723,23 @@ def cmd_benchmark(args):
             generator=(via or "api"),
         )
     else:
-        before_text = args.before or ""
-        after_text = args.after or ""
-        if before_text and Path(before_text).expanduser().exists():
-            before_text = Path(before_text).expanduser().read_text()
-        if after_text and Path(after_text).expanduser().exists():
-            after_text = Path(after_text).expanduser().read_text()
+        def _read_prompt_arg(value, flag):
+            """--before/--after take a file path; inline text still works,
+            but a value that *looks* like a path and doesn't exist is almost
+            certainly a typo — die instead of scoring the filename string."""
+            if not value:
+                return ""
+            path = Path(value).expanduser()
+            if path.exists():
+                return path.read_text()
+            looks_like_path = ("/" in value
+                               or (len(value.split()) == 1 and "." in Path(value).name))
+            if looks_like_path:
+                die(f"{flag}: file not found: {value}")
+            return value
+
+        before_text = _read_prompt_arg(args.before, "--before")
+        after_text = _read_prompt_arg(args.after, "--after")
         if not before_text and not after_text:
             die("Provide --before/--after or use --enhance")
         before_scores = _score(before_text, "BEFORE") if before_text else None
@@ -711,6 +774,31 @@ BENCH_DIMS = [
 ]
 
 
+def _as_number(value):
+    """Coerce a judge-supplied score to a number, or None. Judges emit ints,
+    floats, numeric strings, and garbage — never trust the shape."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return value
+    if isinstance(value, str):
+        try:
+            return float(value) if "." in value else int(value)
+        except ValueError:
+            return None
+    return None
+
+
+def _dim_score(scores, key):
+    """Extract a dimension score, tolerating both {'score': N} and bare N."""
+    if not scores:
+        return None
+    value = scores.get(key)
+    if isinstance(value, dict):
+        value = value.get("score")
+    return _as_number(value)
+
+
 def render_benchmark_report(before_scores, after_scores, judge_via=None,
                             judge_model=None, generated=False):
     """Human-readable benchmark report: totals with meter bars, verdict
@@ -719,14 +807,14 @@ def render_benchmark_report(before_scores, after_scores, judge_via=None,
     use_ascii = os.environ.get("TERM") == "dumb"
 
     def verdict_badge(scores):
-        verdict = scores.get("verdict", "?")
+        verdict = str(scores.get("verdict", "?"))
         return term.colorize(verdict, VERDICT_COLORS.get(verdict, "white"), bold=True)
 
     def total_line(tag, scores):
-        total = scores.get("total", "?")
-        bar = term.score_bar(total if isinstance(total, (int, float)) else None,
-                             max_value=35, width=14, use_ascii=use_ascii)
-        return f"  {tag:<8} {str(total) + '/35':>6}  {bar}  {verdict_badge(scores)}"
+        total = _as_number(scores.get("total"))
+        bar = term.score_bar(total, max_value=35, width=14, use_ascii=use_ascii)
+        shown = f"{total:g}/35" if total is not None else "?/35"
+        return f"  {tag:<8} {shown:>6}  {bar}  {verdict_badge(scores)}"
 
     print()
     for line in term.header("pe benchmark — 7-dimension rubric", f"v{VERSION}", width):
@@ -740,25 +828,27 @@ def render_benchmark_report(before_scores, after_scores, judge_via=None,
         print(total_line("BEFORE", before_scores))
     if after_scores:
         print(total_line("AFTER", after_scores))
-    if before_scores and after_scores:
-        delta = after_scores.get("total", 0) - before_scores.get("total", 0)
-        pct = (delta / max(before_scores.get("total", 1), 1)) * 100
+    b_total = _as_number(before_scores.get("total")) if before_scores else None
+    a_total = _as_number(after_scores.get("total")) if after_scores else None
+    if b_total is not None and a_total is not None:
+        delta = a_total - b_total
+        pct = (delta / max(b_total, 1)) * 100
         arrow = "↑" if delta > 0 else ("↓" if delta < 0 else "→")
         color = "green" if delta > 0 else ("red" if delta < 0 else "dim")
-        print(f"  {'DELTA':<8} {term.colorize(f'{arrow}{abs(delta)} points ({pct:+.0f}%)', color, bold=True)}")
+        print(f"  {'DELTA':<8} {term.colorize(f'{arrow}{abs(delta):g} points ({pct:+.0f}%)', color, bold=True)}")
     print()
     bar_w = 5
     head = f"  {'Dimension':<25} {'BEFORE':<{bar_w + 3}} {'AFTER':<{bar_w + 3}} {'Δ':>4}"
     print(term.colorize(head, "white", bold=True))
     print(f"  {term.rule(min(width - 4, 50), use_ascii)}")
     for key, label in BENCH_DIMS:
-        b_s = before_scores.get(key, {}).get("score") if before_scores else None
-        a_s = after_scores.get(key, {}).get("score") if after_scores else None
-        b_cell = f"{term.score_bar(b_s, 5, bar_w, use_ascii)} {b_s if b_s is not None else '—'}"
-        a_cell = f"{term.score_bar(a_s, 5, bar_w, use_ascii)} {a_s if a_s is not None else '—'}"
-        if isinstance(b_s, int) and isinstance(a_s, int):
+        b_s = _dim_score(before_scores, key)
+        a_s = _dim_score(after_scores, key)
+        b_cell = f"{term.score_bar(b_s, 5, bar_w, use_ascii)} {f'{b_s:g}' if b_s is not None else '—'}"
+        a_cell = f"{term.score_bar(a_s, 5, bar_w, use_ascii)} {f'{a_s:g}' if a_s is not None else '—'}"
+        if b_s is not None and a_s is not None:
             d = a_s - b_s
-            d_str = term.colorize(f"+{d}" if d > 0 else str(d),
+            d_str = term.colorize(f"+{d:g}" if d > 0 else f"{d:g}",
                                   "green" if d > 0 else ("red" if d < 0 else "dim"))
         else:
             d_str = term.colorize("—", "dim")
@@ -777,7 +867,8 @@ def cmd_store(args):
     if action == "list":
         records = store_read()
         records.sort(key=lambda r: r.get("timestamp", ""), reverse=True)
-        limit = getattr(args, 'limit', 20) or 20
+        total_all = len(records)
+        limit = max(1, getattr(args, 'limit', 20) or 20)
         records = records[:limit]
         if getattr(args, 'json', False):
             print(json.dumps(records, indent=2, ensure_ascii=False))
@@ -799,13 +890,12 @@ def cmd_store(args):
             when = term.colorize(f"{term.relative_time(r.get('timestamp', '')):<9}", "dim")
             gen = f"{(r.get('generator') or r.get('agent') or 'api'):<9}"
             bm = r.get("benchmark") or {}
-            after_total = bm.get("after", {}).get("total")
+            after_total = (bm.get("after") or {}).get("total")
             score = f"{after_total}/35" if isinstance(after_total, int) else "—"
             score_col = "green" if isinstance(after_total, int) and after_total >= 28 else "white"
             seed = term.truncate((r.get("seed") or "").replace("\n", " "), seed_w)
             print(f"  {rid} {when} {gen} {term.colorize(f'{score:<7}', score_col)} {seed}")
         print(term.rule(width))
-        total_all = len(store_read())
         print(term.footer([f"showing {len(records)} of {total_all}",
                            "pe store show <id>", "pe store stats"]))
     elif action == "stats":
@@ -948,6 +1038,15 @@ def cmd_doctor(args):
                 data = json.loads(resp.read().decode())
                 models = len(data.get("data", [])) if isinstance(data, dict) else "ok"
             env_checks.append(("ok", "LLM connectivity", f"{models} models at {config['base_url']}"))
+        except urllib.error.HTTPError as e:
+            if e.code in (404, 405):
+                # Provider has no /models route — not evidence the chat
+                # endpoint is broken, so informational only.
+                env_checks.append(("skip", "LLM connectivity",
+                                   f"no /models route at {config['base_url']} (HTTP {e.code}) — can't verify"))
+            else:
+                env_checks.append(("fail", "LLM connectivity", f"HTTP {e.code} from {config['base_url']}"))
+                critical_fail.append("LLM connectivity")
         except Exception as e:
             env_checks.append(("fail", "LLM connectivity", str(e)[:60]))
             critical_fail.append("LLM connectivity")
@@ -1044,6 +1143,12 @@ def cmd_init(args):
     if env_file.exists():
         backup = env_file.with_name(env_file.name + ".bak")
         shutil.copy2(env_file, backup)
+        try:
+            # The original may predate pe init with umask-default permissions;
+            # the backup still holds the API key, so lock it down too.
+            backup.chmod(0o600)
+        except OSError:
+            pass
         print(term.colorize(f"\n  Backed up existing config to {backup}", "dim"))
 
     lines = [
@@ -1053,9 +1158,13 @@ def cmd_init(args):
     ]
     if api_key:
         lines.append(f"LLM_API_KEY={api_key}")
-    env_file.write_text("\n".join(lines) + "\n")
+    # Create owner-only from the first byte — never world-readable, even
+    # briefly, since the file holds the API key.
+    fd = os.open(env_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write("\n".join(lines) + "\n")
     try:
-        env_file.chmod(0o600)
+        env_file.chmod(0o600)  # pre-existing files keep their old mode otherwise
     except OSError:
         pass
     print(f"\n  {term.status_icon('ok')} Wrote {env_file} (permissions 600)")

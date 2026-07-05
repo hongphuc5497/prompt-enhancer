@@ -68,9 +68,13 @@ def _build_prompt(seed, workspace_context="", task_mode=False):
 
 
 def _strip_auggie(output):
-    """Strip Auggie's thinking/exploration prefix and ANSI escape codes."""
+    """Strip Auggie's thinking/exploration prefix and ANSI escape codes.
+
+    Split on the FIRST robot marker — the marker precedes the response, and
+    the enhanced prompt itself may legitimately contain 🤖 later on.
+    """
     if "🤖" in output:
-        output = output.split("🤖")[-1].strip()
+        output = output.split("🤖", 1)[1].strip()
     return re.sub(r'\x1b\[[0-9;]*[a-zA-Z]', '', output)
 
 
@@ -102,11 +106,17 @@ def _find_binary(names):
 
 def _run_agent_cli(cmd, agent_name, timeout=120, env=None):
     """Run an agent CLI, translating every failure mode into RuntimeError
-    with a user-facing message (no tracebacks at the command layer)."""
+    with a user-facing message (no tracebacks at the command layer).
+
+    LLM_API_KEY is stripped from the child environment — agent CLIs use
+    their own auth, and our key (loaded into os.environ from the env file)
+    must not leak into third-party processes.
+    """
+    child_env = {k: v for k, v in os.environ.items() if k != "LLM_API_KEY"}
     try:
         result = subprocess.run(
             cmd, capture_output=True, text=True, timeout=timeout,
-            env={**os.environ, **(env or {})},
+            env={**child_env, **(env or {})},
         )
     except subprocess.TimeoutExpired:
         raise RuntimeError(f"{agent_name} timed out after {timeout}s")

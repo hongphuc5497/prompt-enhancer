@@ -45,8 +45,10 @@
   `prompt-benchmark.py`, `prompt-install.py`, `prompt-store.py`) — fully
   superseded by the `pe` CLI. `install.sh` now installs from PyPI (git as
   fallback) instead of cloning, and its broken symlink fallback is gone.
-- Test suite grew 63 → 83 (retry logic, context pruning, CSV export, store
-  permissions, new term primitives, viewer styling, binary discovery).
+- Test suite grew 63 → 100+ (retry logic, context pruning and secret-file
+  skipping, CSV export, store permissions and corruption tolerance, judge
+  output hardening, new term primitives, viewer styling, binary discovery,
+  command-handler regression coverage).
 
 ## v1.6.1 (2026-06-08) — Config hardening
 - **`LLM_BASE_URL` tolerates a trailing `/v1`** — the client appends
