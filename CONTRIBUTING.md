@@ -34,21 +34,21 @@ pe store list                # check the store
 ## Project Structure
 
 ```
-src/prompt_enhancer/
-├── cli.py          # Unified CLI (persona, enhance-task, install, benchmark, store, doctor, init)
-├── term.py         # Shared terminal primitives (ANSI, width math, charts, key input)
-├── view.py         # Rich prompt viewer + spinner
-├── dashboard.py    # Live analytics TUI
-├── agents.py       # --via backends (claude, codex, auggie, opencode)
-├── lint.py         # Static prompt analysis (no LLM)
-└── __init__.py     # Package metadata + version
+src/prompt_enhancer/   # The distributed package (what pip / brew install)
+├── cli.py             # Unified CLI (persona, enhance-task, install, benchmark, store, dashboard, lint, doctor, init)
+├── term.py            # Shared terminal primitives (ANSI, width math, charts, key input)
+├── view.py            # Rich prompt viewer + spinner
+├── dashboard.py       # Live analytics TUI
+├── agents.py          # --via delegation to existing agent CLIs
+├── lint.py            # Static prompt analysis (no API key)
+└── __init__.py        # Package metadata + version (single source of truth)
 
-tests/test_all.py   # Stdlib unittest suite
+tests/test_all.py      # Stdlib unittest suite
 ```
 
 ## Design Principles
 
-- **Stdlib only**: Zero runtime dependencies beyond Python's stdlib — including the TUI.
+- **Stdlib only**: Zero runtime dependencies beyond Python's stdlib — including the TUI; the build needs only `setuptools`.
 - **Auto-store**: Every enhancement is logged automatically. No `--save` flag needed.
 - **7-dimension rubric**: Benchmark scoring follows the SurePrompts Quality Rubric (Role Clarity, Context, Instructions, Format, Examples, Constraints, Validation).
 - **Degrade gracefully**: Every command must work when piped (no ANSI, no hangs) and on `TERM=dumb`.

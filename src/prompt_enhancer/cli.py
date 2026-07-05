@@ -53,6 +53,16 @@ PROFILES = ["senior-dev", "architect", "reviewer", "sre", "product", "mentor"]
 CONTEXT_PATTERNS = ["AGENTS.md", "CLAUDE.md", ".cursorrules", ".github/copilot-instructions.md"]
 STACK_SIGNALS = ["package.json", "pyproject.toml", "Cargo.toml", "go.mod", "Makefile", "docker-compose.yml"]
 
+# Dirs never worth scanning for context — heavy, vendored, or VCS internals.
+IGNORE_DIRS = {".git", "node_modules", ".venv", "venv", "env", "__pycache__",
+               "dist", "build", "target", ".next", ".nuxt", ".mypy_cache",
+               ".pytest_cache", ".ruff_cache", ".tox", "vendor", ".idea",
+               ".gradle", ".cache"}
+
+# Filenames/suffixes we never read into a prompt (avoid leaking secrets to the LLM).
+SENSITIVE_EXACT = {"id_rsa", "id_ed25519", "id_dsa", "id_ecdsa"}
+SENSITIVE_SUFFIXES = (".pem", ".key", ".p12", ".pfx")
+
 
 def load_config():
     env_file = Path.home() / ".prompt-enhancer.env"
@@ -76,69 +86,56 @@ def load_config():
 # Workspace Context (Auggie's #1 blocker fix)
 # ═══════════════════════════════════════════════════════════════════
 
-# Directories that never hold project-level agent config — skipped during
-# context discovery so large repos stay fast and vendored files don't leak in.
-PRUNE_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__",
-              "dist", "build", "target", ".tox", ".mypy_cache", ".next",
-              ".cache", "vendor", ".idea", ".vscode"}
-CONTEXT_SEARCH_DEPTH = 3  # root + two levels is where agent configs live
-
-
-def _find_context_file(root, pattern, max_depth=CONTEXT_SEARCH_DEPTH):
-    """First match for `pattern` under `root`, shallow-first, pruned."""
-    direct = root / pattern
-    if direct.is_file():
-        return direct
-    if "/" in pattern:  # nested patterns are only checked at the root
-        return None
-    frontier = [root]
-    for _depth in range(max_depth):
-        next_frontier = []
-        for d in frontier:
-            try:
-                entries = sorted(d.iterdir())
-            except (PermissionError, OSError):
-                continue
-            for entry in entries:
-                if entry.is_file() and entry.name == pattern:
-                    return entry
-                if entry.is_dir() and entry.name not in PRUNE_DIRS \
-                        and not entry.name.startswith("."):
-                    next_frontier.append(entry)
-        frontier = next_frontier
-    return None
+def _is_sensitive(name):
+    """True if a filename looks like a secret we shouldn't ship to an LLM."""
+    return (name in SENSITIVE_EXACT
+            or name.startswith(".env")
+            or name.endswith(SENSITIVE_SUFFIXES))
 
 
 def collect_context(project_dir, max_content=2000):
-    """Discover and read project context files. Mirrors Auggie's workspace awareness."""
-    cwd = Path(project_dir).resolve()
+    """Discover and read project context files. Mirrors Auggie's workspace
+    awareness. Prunes heavy/vendored dirs (IGNORE_DIRS) and skips
+    secret-looking files so they never reach the LLM."""
+    root = Path(project_dir).resolve()
     context_parts = []
 
-    # Context files (AGENTS.md, CLAUDE.md, etc.) — root first, shallow search,
-    # vendor dirs pruned so node_modules/.git never contribute context.
-    for pattern in CONTEXT_PATTERNS:
-        found = _find_context_file(cwd, pattern)
-        if found is None:
+    # Context files (AGENTS.md, CLAUDE.md, etc.) — recursive but pruned;
+    # the shallowest match for each pattern wins.
+    wanted = {Path(p).name for p in CONTEXT_PATTERNS}
+    found = {}  # basename -> (depth, Path)
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in IGNORE_DIRS]
+        depth = len(Path(dirpath).relative_to(root).parts)
+        for fn in filenames:
+            if fn in wanted and not _is_sensitive(fn):
+                prev = found.get(fn)
+                if prev is None or depth < prev[0]:
+                    found[fn] = (depth, Path(dirpath) / fn)
+
+    for pattern in CONTEXT_PATTERNS:  # stable, documented order
+        entry = found.get(Path(pattern).name)
+        if not entry:
             continue
         try:
-            content = found.read_text()
+            content = entry[1].read_text()
         except (PermissionError, OSError, UnicodeDecodeError):
             continue
         if len(content) > max_content:
             content = content[:max_content] + "\n... (truncated)"
-        context_parts.append(f"## {found.name}\n```\n{content}\n```")
+        context_parts.append(f"## {entry[1].name}\n```\n{content}\n```")
 
-    # Stack signals (package.json, Cargo.toml, etc.)
+    # Stack signals (package.json, Cargo.toml, etc.) — project root only.
     for signal in STACK_SIGNALS:
-        path = cwd / signal
-        if path.exists():
+        path = root / signal
+        if path.exists() and not _is_sensitive(path.name):
             try:
                 content = path.read_text()
-                if len(content) > max_content:
-                    content = content[:max_content] + "\n... (truncated)"
-                context_parts.append(f"## {signal} (tech stack)\n```\n{content}\n```")
             except (PermissionError, OSError, UnicodeDecodeError):
                 continue
+            if len(content) > max_content:
+                content = content[:max_content] + "\n... (truncated)"
+            context_parts.append(f"## {signal} (tech stack)\n```\n{content}\n```")
 
     return "\n\n".join(context_parts)
 
@@ -148,22 +145,48 @@ def collect_context(project_dir, max_content=2000):
 # ═══════════════════════════════════════════════════════════════════
 
 class LLMError(Exception):
-    """A failed LLM API call, with a user-facing message."""
+    """An LLM API call failed. Raised instead of exiting so the enhancement
+    functions stay importable; the CLI boundary in main() turns it into a
+    clean error message."""
 
 
 RETRYABLE_STATUS = {429, 500, 502, 503, 504}
-MAX_RETRIES = 3  # total attempts, with exponential backoff between them
+
+
+def _endpoint(base_url, suffix):
+    """Join base_url with an OpenAI-style path suffix without doubling /v1.
+
+    Handles a bare host, a host ending in /v1, or a full URL already ending in
+    the suffix. `suffix` is given without a leading slash (e.g. 'chat/completions').
+    """
+    base = base_url.rstrip("/")
+    suffix = suffix.strip("/")
+    if base.endswith("/" + suffix):
+        return base
+    if base.endswith("/v1"):
+        return f"{base}/{suffix}"
+    return f"{base}/v1/{suffix}"
+
+
+def _sleep_backoff(attempt, retry_after=None):
+    """Exponential backoff (1s, 2s, 4s, ...), honoring a Retry-After header."""
+    delay = float(2 ** attempt)
+    if retry_after:
+        try:
+            delay = max(delay, float(retry_after))
+        except (TypeError, ValueError):
+            pass
+    time.sleep(delay)
 
 
 def call_llm(prompt, config, model=None, max_tokens=4096, temperature=0.7,
-             timeout=180):
-    """POST to an OpenAI-compatible /v1/chat/completions endpoint.
+             retries=3, timeout=180):
+    """Call an OpenAI-compatible chat-completions endpoint.
 
-    Retries transient failures (429/5xx and connection errors) with
-    exponential backoff. Raises LLMError on permanent failure — callers at
-    the command layer decide how to exit.
+    Retries transient failures (timeouts, connection errors, 429/5xx) with
+    exponential backoff. Raises LLMError on unrecoverable failures.
     """
-    url = f"{config['base_url'].rstrip('/')}/v1/chat/completions"
+    url = _endpoint(config["base_url"], "chat/completions")
     body = json.dumps({
         "model": model or config["model"],
         "messages": [{"role": "user", "content": prompt}],
@@ -171,10 +194,8 @@ def call_llm(prompt, config, model=None, max_tokens=4096, temperature=0.7,
         "max_tokens": max_tokens,
     }).encode()
 
-    last_error = None
-    for attempt in range(MAX_RETRIES):
-        if attempt:
-            time.sleep(2 ** attempt)  # 2s, 4s
+    last_err = None
+    for attempt in range(retries):
         req = urllib.request.Request(url, data=body, method="POST")
         req.add_header("Content-Type", "application/json")
         req.add_header("Authorization", f"Bearer {config['api_key']}")
@@ -185,17 +206,25 @@ def call_llm(prompt, config, model=None, max_tokens=4096, temperature=0.7,
                 raise LLMError(f"Unexpected API response: {json.dumps(result)[:200]}")
             return result["choices"][0]["message"]["content"]
         except urllib.error.HTTPError as e:
-            detail = e.read().decode(errors="replace")[:500]
-            last_error = LLMError(f"API error ({e.code}): {detail}")
-            if e.code not in RETRYABLE_STATUS:
-                raise last_error
-        except urllib.error.URLError as e:
-            last_error = LLMError(f"Connection error: {e.reason} (check LLM_BASE_URL: {config['base_url']})")
-        except TimeoutError:
-            last_error = LLMError(f"Request timed out after {timeout}s")
+            try:
+                detail = e.read().decode(errors="replace")[:500]
+            except Exception:
+                detail = ""
+            last_err = LLMError(f"API error ({e.code}): {detail}")
+            if e.code in RETRYABLE_STATUS and attempt < retries - 1:
+                _sleep_backoff(attempt, e.headers.get("Retry-After") if e.headers else None)
+                continue
+            raise last_err
+        except (urllib.error.URLError, TimeoutError) as e:
+            reason = getattr(e, "reason", e)
+            last_err = LLMError(f"Connection error: {reason} (check LLM_BASE_URL: {config['base_url']})")
+            if attempt < retries - 1:
+                _sleep_backoff(attempt)
+                continue
+            raise last_err
         except json.JSONDecodeError:
             raise LLMError("API returned invalid JSON. Check your LLM_BASE_URL.")
-    raise last_error
+    raise last_err or LLMError("LLM call failed after retries")
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -214,6 +243,8 @@ def store_init():
     if not marker.exists():
         print("📊 Prompt Enhancer stores enhancement history locally.", file=sys.stderr)
         print(f"   Data saved to: {STORE_FILE}", file=sys.stderr)
+        print("   Your seed and discovered workspace files are sent to the configured LLM", file=sys.stderr)
+        print("   (LLM_BASE_URL, or the --via agent); pass --no-context to limit sharing.", file=sys.stderr)
         print("   Use 'pe store delete <id>' or 'pe store clear' to manage.", file=sys.stderr)
         print("   Use --no-store to skip saving. See README for details.", file=sys.stderr)
         print("", file=sys.stderr)
@@ -233,7 +264,14 @@ def _ensure_store_dir():
         pass  # non-POSIX filesystems
 
 
-def store_save(seed, enhanced, agent=None, project=None, profile=None, benchmark=None, duration_ms=None):
+def store_save(seed, enhanced, agent=None, project=None, profile=None, benchmark=None,
+               duration_ms=None, generator=None):
+    """Append one enhancement record.
+
+    `agent` = install target (set by `pe install`); `generator` = how it was
+    produced ("api" or the --via agent name). They were historically conflated
+    in `agent`; readers fall back to `agent` for old records.
+    """
     import uuid
     _ensure_store_dir()
     record = {
@@ -244,6 +282,7 @@ def store_save(seed, enhanced, agent=None, project=None, profile=None, benchmark
         "enhanced": enhanced[:5000],
         "enhanced_length": len(enhanced),
         "agent": agent,
+        "generator": generator,
         "project": project or str(Path.cwd()),
         "profile": profile,
         "benchmark": benchmark,
@@ -425,26 +464,24 @@ def cmd_persona(args):
 
     from . import view
 
+    profile = getattr(args, 'profile', None)
+    project = getattr(args, 'project', str(Path.cwd()))
+    workspace = collect_context(project) if not getattr(args, 'no_context', False) else ""
+
     t0 = time.time()
     if via:
         # Delegate to existing agent — no API key needed
         from . import agents
         with view.Spinner(f"Enhancing via {via}"):
-            enhanced = agents.enhance(seed, via_agent=via)
+            enhanced = agents.enhance(seed, via_agent=via, workspace_context=workspace)
     else:
         config = load_config()
         if not config["api_key"]:
             die("LLM_API_KEY not set. Run 'pe init' to configure, or use --via <agent>.")
-        profile = getattr(args, 'profile', None)
-        project = getattr(args, 'project', str(Path.cwd()))
-        workspace = collect_context(project) if not getattr(args, 'no_context', False) else ""
         concise = getattr(args, 'concise', False)
         with view.Spinner(f"Enhancing with {config['model']}"):
             enhanced = persona(seed, config, workspace, profile, concise)
     duration_ms = int((time.time() - t0) * 1000)
-
-    profile = getattr(args, 'profile', None)
-    project = getattr(args, 'project', str(Path.cwd()))
 
     # Output: rich viewer or raw
     if getattr(args, 'json', False):
@@ -457,7 +494,8 @@ def cmd_persona(args):
     # Save to store
     if not getattr(args, 'no_store', False):
         store_init()
-        store_save(seed, enhanced, via or None, project, profile, duration_ms=duration_ms)
+        store_save(seed, enhanced, generator=(via or "api"), project=project,
+                   profile=profile, duration_ms=duration_ms)
         if not getattr(args, 'json', False) and not getattr(args, 'raw', False):
             view.log_progress("Saved to store")
 
@@ -478,17 +516,18 @@ def cmd_enhance_task(args):
 
     from . import view
 
+    project = getattr(args, 'project', str(Path.cwd()))
+    workspace = collect_context(project) if not getattr(args, 'no_context', False) else ""
+
     t0 = time.time()
     if via:
         from . import agents
         with view.Spinner(f"Enhancing via {via}"):
-            enhanced = agents.enhance(seed, via_agent=via)
+            enhanced = agents.enhance(seed, via_agent=via, workspace_context=workspace, task_mode=True)
     else:
         config = load_config()
         if not config["api_key"]:
             die("LLM_API_KEY not set. Run 'pe init' to configure, or use --via <agent>.")
-        project = getattr(args, 'project', str(Path.cwd()))
-        workspace = collect_context(project) if not getattr(args, 'no_context', False) else ""
         with view.Spinner(f"Enhancing task with {config['model']}"):
             enhanced = enhance_task(seed, config, workspace)
     duration_ms = int((time.time() - t0) * 1000)
@@ -504,7 +543,7 @@ def cmd_enhance_task(args):
     # Save
     if not getattr(args, 'no_store', False):
         store_init()
-        store_save(seed, enhanced, via or None, project=getattr(args, 'project', str(Path.cwd())), duration_ms=duration_ms)
+        store_save(seed, enhanced, generator=(via or "api"), project=project, duration_ms=duration_ms)
 
     # Clipboard
     if getattr(args, 'copy', False):
@@ -541,7 +580,7 @@ def cmd_install(args):
         print(json.dumps({"status": "ok", "seed": seed[:200], "enhanced": enhanced, "agent": args.agent, "duration_ms": duration_ms}, ensure_ascii=False))
         if not getattr(args, 'no_store', False) and not getattr(args, 'dry_run', False):
             store_init()
-            store_save(seed, enhanced, args.agent, project, profile, duration_ms=duration_ms)
+            store_save(seed, enhanced, args.agent, project, profile, duration_ms=duration_ms, generator=(via or "api"))
         return
 
     agents = list(AGENT_CONFIGS.keys()) if args.agent == "all" else [args.agent]
@@ -583,7 +622,7 @@ def cmd_install(args):
 
     if not getattr(args, 'no_store', False) and not getattr(args, 'dry_run', False):
         store_init()
-        store_save(seed, enhanced, args.agent, project, profile, duration_ms=duration_ms)
+        store_save(seed, enhanced, args.agent, project, profile, duration_ms=duration_ms, generator=(via or "api"))
 
 
 def cmd_benchmark(args):
@@ -622,7 +661,6 @@ def cmd_benchmark(args):
         store_init()
         store_save(
             seed, enhanced,
-            agent=via,
             benchmark={
                 "before": before_scores,
                 "after": after_scores,
@@ -630,6 +668,7 @@ def cmd_benchmark(args):
             },
             duration_ms=duration_ms,
             project=project,
+            generator=(via or "api"),
         )
     else:
         before_text = args.before or ""
@@ -752,19 +791,19 @@ def cmd_store(args):
             print(term.rule(width))
             return
         seed_w = max(20, width - 14 - 10 - 10 - 8 - 8)
-        head = f"  {'ID':<13} {'When':<9} {'Agent':<9} {'Score':<7} Seed"
+        head = f"  {'ID':<13} {'When':<9} {'Via':<9} {'Score':<7} Seed"
         print(term.colorize(head, "white", bold=True))
         print(f"  {term.rule(width - 4)}")
         for r in records:
             rid = term.colorize(f"{(r.get('id') or '—'):<13}", "cyan")
             when = term.colorize(f"{term.relative_time(r.get('timestamp', '')):<9}", "dim")
-            agent = f"{(r.get('agent') or 'api'):<9}"
+            gen = f"{(r.get('generator') or r.get('agent') or 'api'):<9}"
             bm = r.get("benchmark") or {}
             after_total = bm.get("after", {}).get("total")
             score = f"{after_total}/35" if isinstance(after_total, int) else "—"
             score_col = "green" if isinstance(after_total, int) and after_total >= 28 else "white"
             seed = term.truncate((r.get("seed") or "").replace("\n", " "), seed_w)
-            print(f"  {rid} {when} {agent} {term.colorize(f'{score:<7}', score_col)} {seed}")
+            print(f"  {rid} {when} {gen} {term.colorize(f'{score:<7}', score_col)} {seed}")
         print(term.rule(width))
         total_all = len(store_read())
         print(term.footer([f"showing {len(records)} of {total_all}",
@@ -782,7 +821,7 @@ def cmd_store(args):
         total = len(records)
         agents = {}
         for r in records:
-            a = r.get("agent") or "api"
+            a = r.get("generator") or r.get("agent") or "api"
             agents[a] = agents.get(a, 0) + 1
         total_chars = sum(r.get("enhanced_length", 0) for r in records)
         with_bench = sum(1 for r in records if r.get("benchmark"))
@@ -801,7 +840,7 @@ def cmd_store(args):
         for label, value in rows:
             print(f"  {term.colorize(term.pad(label, 20), 'dim')} {term.colorize(value, 'white', bold=True)}")
         print()
-        print(term.colorize("  By agent", "white", bold=True))
+        print(term.colorize("  By generator", "white", bold=True))
         print(term.bar_chart(sorted(agents.items(), key=lambda x: -x[1]),
                              max_width=min(30, width - 30), value_fmt="{value}"))
         print(term.rule(width))
@@ -823,8 +862,8 @@ def cmd_store(args):
         for r in matches[:10]:
             rid = term.colorize(r.get("id", "—"), "cyan", bold=True)
             when = term.colorize(term.relative_time(r.get("timestamp", "")), "dim")
-            agent = term.colorize(r.get("agent") or "api", "violet")
-            print(f"\n  {rid}  {when}  {agent}")
+            gen = term.colorize(r.get("generator") or r.get("agent") or "api", "violet")
+            print(f"\n  {rid}  {when}  {gen}")
             seed = (r.get("seed") or "").replace("\n", " ")
             print(f"    {term.truncate(seed, width - 6)}")
         if len(matches) > 10:
@@ -902,7 +941,7 @@ def cmd_doctor(args):
 
     if api_set:
         try:
-            url = f"{config['base_url'].rstrip('/')}/v1/models"
+            url = _endpoint(config['base_url'], "models")
             req = urllib.request.Request(url)
             req.add_header("Authorization", f"Bearer {config['api_key']}")
             with urllib.request.urlopen(req, timeout=10) as resp:
@@ -1023,11 +1062,8 @@ def cmd_init(args):
 
     # Connectivity check with the new values.
     if api_key:
-        norm = base_url.rstrip("/")
-        if norm.endswith("/v1"):
-            norm = norm[:-len("/v1")]
         try:
-            req = urllib.request.Request(f"{norm}/v1/models")
+            req = urllib.request.Request(_endpoint(base_url, "models"))
             req.add_header("Authorization", f"Bearer {api_key}")
             with urllib.request.urlopen(req, timeout=10) as resp:
                 data = json.loads(resp.read().decode())

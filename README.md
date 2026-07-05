@@ -42,7 +42,7 @@ pe init
 
 Or write the config file yourself (`~/.prompt-enhancer.env`):
 ```env
-LLM_API_KEY=sk-your-key-here
+LLM_API_KEY=sk-your-key
 LLM_BASE_URL=https://api.deepseek.com
 LLM_MODEL=deepseek-chat
 ```
@@ -206,9 +206,9 @@ Run `pe init` for guided setup, or edit `~/.prompt-enhancer.env` directly:
 
 ```env
 # ~/.prompt-enhancer.env
-LLM_API_KEY=sk-your-key-here
-LLM_BASE_URL=https://api.deepseek.com   # Default (a trailing /v1 is tolerated)
-LLM_MODEL=deepseek-chat                 # Default
+LLM_API_KEY=sk-your-key
+LLM_BASE_URL=https://api.deepseek.com   # default; a trailing /v1 is tolerated
+LLM_MODEL=deepseek-chat
 ```
 
 Environment variables with the same names override the file. `pe doctor`
