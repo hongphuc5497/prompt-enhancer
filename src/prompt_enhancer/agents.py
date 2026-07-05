@@ -11,9 +11,10 @@ Supported agents:
     opencode — OpenCode (opencode --print)
 """
 
-import subprocess
-import sys
 import os
+import re
+import shutil
+import subprocess
 from pathlib import Path
 
 
@@ -35,22 +36,47 @@ RULES:
 # System Prompt:"""
 
 
+# Directories checked in addition to PATH — covers installs whose bin dir
+# isn't exported in non-interactive shells (e.g. cron, editors).
+_EXTRA_BIN_DIRS = [
+    Path.home() / ".local" / "bin",
+    Path("/usr/local/bin"),
+    Path("/opt/homebrew/bin"),
+]
+
+
 def _find_binary(names):
-    """Find the first available binary from a list of names."""
+    """Find the first available binary from a list of names.
+
+    PATH lookup first (shutil.which — no subprocess), then a few common
+    install locations that may be missing from a non-interactive PATH.
+    """
     for name in names:
-        # Check common locations
-        for prefix in ["", str(Path.home() / ".local/bin/"), str(Path.home() / ".nvm/versions/node/v26.1.0/bin/")]:
-            path = os.path.join(prefix, name)
-            if os.path.exists(path) and os.access(path, os.X_OK):
-                return path
-        # Try which
-        try:
-            result = subprocess.run(["which", name], capture_output=True, text=True, timeout=5)
-            if result.returncode == 0:
-                return result.stdout.strip()
-        except Exception:
-            pass
+        found = shutil.which(name)
+        if found:
+            return found
+        for bin_dir in _EXTRA_BIN_DIRS:
+            candidate = bin_dir / name
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return str(candidate)
     return None
+
+
+def _run_agent_cli(cmd, agent_name, timeout=120, env=None):
+    """Run an agent CLI, translating every failure mode into RuntimeError
+    with a user-facing message (no tracebacks at the command layer)."""
+    try:
+        result = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=timeout,
+            env={**os.environ, **(env or {})},
+        )
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"{agent_name} timed out after {timeout}s")
+    except FileNotFoundError:
+        raise RuntimeError(f"{agent_name} binary vanished mid-run: {cmd[0]}")
+    if result.returncode != 0:
+        raise RuntimeError(f"{agent_name} failed: {result.stderr[:200]}")
+    return result.stdout.strip()
 
 
 def enhance_via_claude(seed, config=None):
@@ -60,14 +86,15 @@ def enhance_via_claude(seed, config=None):
         raise RuntimeError("Claude Code not found. Install: npm install -g @anthropic-ai/claude-code")
 
     prompt = ENHANCEMENT_PROMPT_TEMPLATE.format(seed=seed)
-    result = subprocess.run(
-        [binary, "-p", prompt],
-        capture_output=True, text=True, timeout=120,
-        env={**os.environ, "CLAUDE_CODE_HEADLESS": "1"}
-    )
-    if result.returncode != 0:
-        raise RuntimeError(f"Claude Code failed: {result.stderr[:200]}")
-    return result.stdout.strip()
+    return _run_agent_cli([binary, "-p", prompt], "Claude Code",
+                          env={"CLAUDE_CODE_HEADLESS": "1"})
+
+
+def _clean_auggie_output(output):
+    """Strip Auggie's thinking/exploration prefix and ANSI escapes."""
+    if "🤖" in output:
+        output = output.split("🤖")[-1].strip()
+    return re.sub(r"\x1b\[[0-9;]*[a-zA-Z]", "", output)
 
 
 def enhance_via_codex(seed, config=None):
@@ -77,14 +104,7 @@ def enhance_via_codex(seed, config=None):
         raise RuntimeError("Codex not found. Install: npm install -g @openai/codex")
 
     prompt = ENHANCEMENT_PROMPT_TEMPLATE.format(seed=seed)
-    result = subprocess.run(
-        [binary, prompt],
-        capture_output=True, text=True, timeout=120,
-        env={**os.environ}
-    )
-    if result.returncode != 0:
-        raise RuntimeError(f"Codex failed: {result.stderr[:200]}")
-    return result.stdout.strip()
+    return _run_agent_cli([binary, prompt], "Codex")
 
 
 def enhance_via_auggie(seed, config=None):
@@ -94,22 +114,8 @@ def enhance_via_auggie(seed, config=None):
         raise RuntimeError("Auggie not found. Install: npm install -g @augmentcode/auggie")
 
     prompt = ENHANCEMENT_PROMPT_TEMPLATE.format(seed=seed)
-    result = subprocess.run(
-        [binary, "--print", prompt],
-        capture_output=True, text=True, timeout=120,
-        env={**os.environ}
-    )
-    if result.returncode != 0:
-        raise RuntimeError(f"Auggie failed: {result.stderr[:200]}")
-
-    output = result.stdout.strip()
-    # Strip Auggie's thinking/exploration prefix
-    if "🤖" in output:
-        output = output.split("🤖")[-1].strip()
-    # Strip ANSI escape codes
-    import re
-    output = re.sub(r'\x1b\[[0-9;]*[a-zA-Z]', '', output)
-    return output
+    output = _run_agent_cli([binary, "--print", prompt], "Auggie")
+    return _clean_auggie_output(output)
 
 
 def enhance_via_opencode(seed, config=None):
@@ -119,14 +125,7 @@ def enhance_via_opencode(seed, config=None):
         raise RuntimeError("OpenCode not found.")
 
     prompt = ENHANCEMENT_PROMPT_TEMPLATE.format(seed=seed)
-    result = subprocess.run(
-        [binary, "--print", prompt],
-        capture_output=True, text=True, timeout=120,
-        env={**os.environ}
-    )
-    if result.returncode != 0:
-        raise RuntimeError(f"OpenCode failed: {result.stderr[:200]}")
-    return result.stdout.strip()
+    return _run_agent_cli([binary, "--print", prompt], "OpenCode")
 
 
 # Map agent names to enhancers
@@ -160,19 +159,10 @@ def run_via_agent(prompt, via_agent, timeout=180):
     binary = _find_binary([recipe["binary"]])
     if not binary:
         raise RuntimeError(f"{via_agent} not found on PATH")
-    result = subprocess.run(
-        [binary, *recipe["args"], prompt],
-        capture_output=True, text=True, timeout=timeout,
-        env={**os.environ, **recipe["env"]},
-    )
-    if result.returncode != 0:
-        raise RuntimeError(f"{via_agent} failed: {result.stderr[:200]}")
-    output = result.stdout.strip()
+    output = _run_agent_cli([binary, *recipe["args"], prompt], via_agent,
+                            timeout=timeout, env=recipe["env"])
     if via_agent == "auggie":
-        if "🤖" in output:
-            output = output.split("🤖")[-1].strip()
-        import re
-        output = re.sub(r'\x1b\[[0-9;]*[a-zA-Z]', '', output)
+        output = _clean_auggie_output(output)
     return output
 
 
