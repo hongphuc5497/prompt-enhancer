@@ -1,6 +1,6 @@
 # Changelog
 
-## v1.7.0 (2026-07-05) — Production Hardening
+## v1.7.0 (2026-07-06) — Production Hardening
 - **`pe init`** — interactive setup wizard: prompts for base URL, model, and
   API key (hidden input), writes `~/.prompt-enhancer.env` with `600`
   permissions, backs up any existing config, and runs a live connectivity
