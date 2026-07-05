@@ -8,7 +8,7 @@
 <p align="center">
   <a href="https://pypi.org/project/prompt-enhancer-cli/"><img src="https://img.shields.io/pypi/v/prompt-enhancer-cli?logo=pypi&logoColor=white&label=PyPI&color=3775A9" alt="PyPI"></a>
   <a href="https://github.com/hongphuc5497/prompt-enhancer/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="License: MIT"></a>
-  <a href="https://github.com/hongphuc5497/prompt-enhancer/releases"><img src="https://img.shields.io/badge/version-1.6.0-blue" alt="Version"></a>
+  <a href="https://github.com/hongphuc5497/prompt-enhancer/releases"><img src="https://img.shields.io/badge/version-1.7.0-blue" alt="Version"></a>
   <a href="https://github.com/hongphuc5497/prompt-enhancer"><img src="https://img.shields.io/badge/python-3.12+-blue" alt="Python 3.12+"></a>
   <a href="https://github.com/hongphuc5497/prompt-enhancer"><img src="https://img.shields.io/badge/dependencies-0-lightgrey" alt="Zero dependencies"></a>
 </p>
@@ -35,22 +35,27 @@ pip install git+https://github.com/hongphuc5497/prompt-enhancer.git
 > was already taken). The command is still `pe` (or `prompt-enhancer`) — only
 > the install line changes.
 
-Set your API key:
+Set up your API key (interactive, writes `~/.prompt-enhancer.env` with `600` permissions):
 ```bash
-echo "LLM_API_KEY=*** > ~/.prompt-enhancer.env
+pe init
 ```
 
-Config (`~/.prompt-enhancer.env`):
+Or write the config file yourself (`~/.prompt-enhancer.env`):
 ```env
-LLM_API_KEY=***i...ps://api.deepseek.com
+LLM_API_KEY=sk-your-key-here
+LLM_BASE_URL=https://api.deepseek.com
 LLM_MODEL=deepseek-chat
 ```
 
 Any OpenAI-compatible API works: DeepSeek, OpenAI, OpenRouter, Together, Groq, etc.
+No API key? Delegate to an agent CLI you already have: `pe persona "..." --via claude`.
 
 ## Quick start
 
 ```bash
+# One-time interactive setup
+pe init
+
 # Generate a 7-section system prompt
 pe persona "a senior Rust developer who prefers functional programming"
 
@@ -197,11 +202,18 @@ See [docs/demo.tape](docs/demo.tape) for the VHS terminal recording script.
 
 ## Config
 
+Run `pe init` for guided setup, or edit `~/.prompt-enhancer.env` directly:
+
 ```env
 # ~/.prompt-enhancer.env
-LLM_API_KEY=***i...ps://api.deepseek.com   # Default
-LLM_MODEL=deepseek-chat                    # Default
+LLM_API_KEY=sk-your-key-here
+LLM_BASE_URL=https://api.deepseek.com   # Default (a trailing /v1 is tolerated)
+LLM_MODEL=deepseek-chat                 # Default
 ```
+
+Environment variables with the same names override the file. `pe doctor`
+verifies the whole setup (Python, config, connectivity, agent CLIs) and exits
+non-zero on critical issues, so it can gate CI or dotfile bootstrap scripts.
 
 ## Contributing
 

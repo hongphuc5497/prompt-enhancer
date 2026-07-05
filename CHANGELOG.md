@@ -1,5 +1,53 @@
 # Changelog
 
+## v1.7.0 (2026-07-05) — Production Hardening
+- **`pe init`** — interactive setup wizard: prompts for base URL, model, and
+  API key (hidden input), writes `~/.prompt-enhancer.env` with `600`
+  permissions, backs up any existing config, and runs a live connectivity
+  check against the new values.
+- **LLM client retries** — transient failures (HTTP 429/5xx, connection
+  errors, timeouts) now retry up to 3 attempts with exponential backoff.
+  Permanent failures raise a clean one-line error instead of a traceback;
+  Ctrl-C exits 130 quietly.
+- **Context discovery is pruned and bounded** — workspace discovery no longer
+  `rglob`s the whole tree: root-level configs win, vendor dirs
+  (`node_modules`, `.git`, `.venv`, `dist`, …) are skipped, and the search
+  stops three levels deep. Big repos are fast and vendored `CLAUDE.md` files
+  can no longer leak into prompts.
+- **Fixed: `pe install --via <agent>`** — the flag was accepted but silently
+  ignored; install now delegates to the agent CLI and no longer demands an
+  API key when `--via` is given.
+- **Fixed: `duration_ms` was dropped** — `pe persona` never saved it and
+  `pe enhance-task` recorded a hard-coded 0. Both now store the real latency
+  and show it in the viewer header; `pe store stats` reports the average.
+- **Fixed: CSV export crashed on evolving schemas** — `pe store export
+  --format csv` now unions columns across all records and serializes nested
+  fields as JSON.
+- **`pe doctor` overhaul** — grouped sections (Environment / Store /
+  Workspace configs / Agent CLIs), informational vs critical tiers, and a
+  meaningful exit code (1 on critical issues) so it can gate scripts.
+- **Benchmark report redesign** — segmented meter bars per dimension,
+  color-coded verdict badges and deltas, and the judge's one-line summary.
+- **`pe store` UI** — `list` gained relative timestamps, benchmark scores,
+  and width-aware truncation; `stats` gained duration/first-record lines and
+  an agent bar chart; `search` output is readable.
+- **Richer prompt viewer** — renders the document title, numbered lists,
+  fenced code blocks (verbatim, dimmed), and inline `**bold**`/`` `code` ``
+  styling; spinner shows a red ✖ when the wrapped call fails.
+- **Store hygiene** — `~/.prompt-enhancer/` is created `700` and
+  `store.jsonl` `600` (records contain prompt content).
+- **Agent discovery cleanup** — binary lookup uses `shutil.which` plus common
+  install dirs instead of spawning `which` and a hard-coded nvm path; agent
+  CLI timeouts surface as clean errors.
+- **CLI polish** — `pe -V/--version`, `prog=pe` in help, examples in
+  `pe --help`, quiet `BrokenPipeError` handling (`pe store list | head`).
+- **Removed legacy top-level scripts** (`prompt-enhancer.py`,
+  `prompt-benchmark.py`, `prompt-install.py`, `prompt-store.py`) — fully
+  superseded by the `pe` CLI. `install.sh` now installs from PyPI (git as
+  fallback) instead of cloning, and its broken symlink fallback is gone.
+- Test suite grew 63 → 83 (retry logic, context pruning, CSV export, store
+  permissions, new term primitives, viewer styling, binary discovery).
+
 ## v1.6.1 (2026-06-08) — Config hardening
 - **`LLM_BASE_URL` tolerates a trailing `/v1`** — the client appends
   `/v1/chat/completions` itself, so a base URL of `https://host`,

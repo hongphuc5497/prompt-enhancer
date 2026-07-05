@@ -12,47 +12,52 @@ cd prompt-enhancer
 # Install in editable mode
 python3 -m pip install --user -e .
 
-# Configure your LLM API key
-echo 'LLM_API_KEY=*** > ~/.prompt-enhancer.env
+# Configure your LLM API key (interactive)
+pe init
 
 # Verify
-prompt-enhancer version
+pe version
+pe doctor
 ```
 
 ## Running Tests
 
 ```bash
-# Dry-run the enhancer (no API call)
-prompt-enhancer benchmark --enhance "test" --json
+# Full suite — stdlib unittest, zero dependencies, no network
+python3 -m unittest tests.test_all -v
 
-# Check the store
-prompt-enhancer store list
+# Manual smoke checks
+pe lint README.md            # no API key needed
+pe store list                # check the store
 ```
 
 ## Project Structure
 
 ```
 src/prompt_enhancer/
-├── cli.py          # Unified CLI (enhance, install, benchmark, store)
-├── __init__.py     # Package metadata
+├── cli.py          # Unified CLI (persona, enhance-task, install, benchmark, store, doctor, init)
+├── term.py         # Shared terminal primitives (ANSI, width math, charts, key input)
+├── view.py         # Rich prompt viewer + spinner
+├── dashboard.py    # Live analytics TUI
+├── agents.py       # --via backends (claude, codex, auggie, opencode)
+├── lint.py         # Static prompt analysis (no LLM)
+└── __init__.py     # Package metadata + version
 
-prompt-enhancer.py  # Legacy standalone enhancer (stdlib only)
-prompt-benchmark.py # Legacy standalone benchmark
-prompt-install.py   # Legacy standalone installer
-prompt-store.py     # Legacy standalone store
+tests/test_all.py   # Stdlib unittest suite
 ```
 
 ## Design Principles
 
-- **Stdlib only**: The core tools (`prompt-enhancer.py`, `prompt-benchmark.py`) have zero dependencies beyond Python's stdlib. The pip package adds only `setuptools`.
+- **Stdlib only**: Zero runtime dependencies beyond Python's stdlib — including the TUI.
 - **Auto-store**: Every enhancement is logged automatically. No `--save` flag needed.
 - **7-dimension rubric**: Benchmark scoring follows the SurePrompts Quality Rubric (Role Clarity, Context, Instructions, Format, Examples, Constraints, Validation).
+- **Degrade gracefully**: Every command must work when piped (no ANSI, no hangs) and on `TERM=dumb`.
 
 ## Pull Request Guidelines
 
 1. Keep changes small and focused — one concern per PR.
-2. Test locally: `prompt-enhancer enhance "test" --no-store`
-3. Ensure the legacy scripts still work (`python3 prompt-enhancer.py "test"`).
+2. Run the test suite: `python3 -m unittest tests.test_all`
+3. Test locally: `pe persona "test" --no-store` (or `--via claude` without an API key).
 4. Update the CHANGELOG if your change is user-facing.
 
 ## Issues
