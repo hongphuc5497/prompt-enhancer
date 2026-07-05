@@ -183,7 +183,61 @@ def footer(parts, use_ascii=False):
     return colorize("  " + f"  {vsep}  ".join(parts), "dim")
 
 
+# ── Time ───────────────────────────────────────────────────────────
+
+def relative_time(iso_ts, now=None):
+    """Human-relative time from an ISO-8601 UTC timestamp: '2h ago', 'just now'.
+
+    Falls back to the raw string when the timestamp can't be parsed.
+    """
+    from datetime import datetime, timezone
+    try:
+        ts = datetime.fromisoformat(iso_ts.replace("Z", "+00:00"))
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+    except (ValueError, AttributeError):
+        return iso_ts or "—"
+    now = now or datetime.now(timezone.utc)
+    seconds = (now - ts).total_seconds()
+    if seconds < 0:
+        return iso_ts[:16].replace("T", " ")
+    if seconds < 60:
+        return "just now"
+    for unit_seconds, suffix in ((86400 * 365, "y"), (86400 * 30, "mo"),
+                                 (86400 * 7, "w"), (86400, "d"),
+                                 (3600, "h"), (60, "m")):
+        if seconds >= unit_seconds:
+            return f"{int(seconds // unit_seconds)}{suffix} ago"
+    return "just now"
+
+
 # ── Charts ─────────────────────────────────────────────────────────
+
+def score_bar(value, max_value=5, width=None, use_ascii=False,
+              color_by_value=True):
+    """Segmented meter for a bounded score: ▰▰▰▰▱ (or ####- in ASCII).
+
+    Colors green/yellow/red by fill ratio unless color_by_value is False.
+    Non-numeric values render an empty dim bar.
+    """
+    width = width or max_value
+    filled_ch, empty_ch = ("#", "-") if use_ascii else ("▰", "▱")
+    if not isinstance(value, (int, float)):
+        return colorize(empty_ch * width, "dim")
+    ratio = max(0.0, min(value / max_value, 1.0)) if max_value else 0.0
+    filled = round(ratio * width)
+    color = "green" if ratio >= 0.8 else ("yellow" if ratio >= 0.5 else "red")
+    if not color_by_value:
+        color = "cyan"
+    return colorize(filled_ch * filled, color) + colorize(empty_ch * (width - filled), "dim")
+
+
+def status_icon(state, use_ascii=False):
+    """Uniform status glyphs: ok ✓ (green), fail ✗ (red), skip/neutral ○ (dim)."""
+    glyphs = {"ok": ("✓", "OK"), "fail": ("✗", "XX"), "skip": ("○", "--")}
+    colors = {"ok": "green", "fail": "red", "skip": "dim"}
+    glyph = glyphs.get(state, glyphs["skip"])[1 if use_ascii else 0]
+    return colorize(glyph, colors.get(state, "dim"), bold=(state == "fail"))
 
 def sparkline(values, width=20, use_ascii=False, label=""):
     """Unicode (or ASCII) sparkline from a list of numeric values."""
