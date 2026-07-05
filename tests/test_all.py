@@ -517,6 +517,36 @@ class TestBlindJudge(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             run_via_agent("hi", "no-such-agent")
 
+    def test_benchmark_enhance_via_agent_needs_no_api_key(self):
+        """--enhance --via <agent> --judge-via <agent> must run keyless
+        (regression: --via used to be accepted but silently ignored)."""
+        import io
+        from prompt_enhancer import cli as cli_mod
+        fake_json = '{"total":30,"verdict":"production-ready","summary":"x"}'
+        args = MagicMock()
+        args.enhance = "a test seed"
+        args.before = None
+        args.after = None
+        args.via = "claude"
+        args.judge_via = "claude"
+        args.judge_model = None
+        args.json = True
+        args.no_context = True
+        args.project = "/tmp"
+        captured = io.StringIO()
+        with patch.object(cli_mod, "load_config",
+                          return_value={"api_key": "", "base_url": "", "model": "m"}), \
+             patch("prompt_enhancer.agents.enhance",
+                   return_value="# System Prompt: X") as mock_enhance, \
+             patch("prompt_enhancer.agents.run_via_agent", return_value=fake_json), \
+             patch.object(cli_mod, "store_init"), \
+             patch.object(cli_mod, "store_save"), \
+             patch("sys.stdout", captured):
+            cli_mod.cmd_benchmark(args)
+        mock_enhance.assert_called_once()
+        out = json.loads(captured.getvalue())
+        self.assertEqual(out["after"]["total"], 30)
+
 
 # ═══════════════════════════════════════════════════════════════════
 # Shared terminal primitives (term.py)
@@ -579,6 +609,244 @@ class TestTerm(unittest.TestCase):
     def test_copy_to_clipboard_returns_false_without_tool(self):
         with patch("prompt_enhancer.term.shutil.which", return_value=None):
             self.assertFalse(term.copy_to_clipboard("hi"))
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Context discovery pruning (v1.7.0)
+# ═══════════════════════════════════════════════════════════════════
+
+class TestContextPruning(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp()
+        self.project = Path(self.tmpdir)
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_vendor_dirs_are_pruned(self):
+        """CLAUDE.md inside node_modules must never contribute context."""
+        nested = self.project / "node_modules" / "some-dep"
+        nested.mkdir(parents=True)
+        (nested / "CLAUDE.md").write_text("# Vendored — must not leak")
+        ctx = collect_context(str(self.project))
+        self.assertNotIn("Vendored", ctx)
+
+    def test_root_file_preferred_over_nested(self):
+        sub = self.project / "packages" / "app"
+        sub.mkdir(parents=True)
+        (sub / "AGENTS.md").write_text("# Nested rules")
+        (self.project / "AGENTS.md").write_text("# Root rules")
+        ctx = collect_context(str(self.project))
+        self.assertIn("Root rules", ctx)
+        self.assertNotIn("Nested rules", ctx)
+
+    def test_nested_file_found_when_no_root(self):
+        sub = self.project / "packages"
+        sub.mkdir()
+        (sub / "CLAUDE.md").write_text("# Subdir rules")
+        ctx = collect_context(str(self.project))
+        self.assertIn("Subdir rules", ctx)
+
+    def test_copilot_nested_pattern_found_at_root(self):
+        gh = self.project / ".github"
+        gh.mkdir()
+        (gh / "copilot-instructions.md").write_text("# Copilot rules")
+        ctx = collect_context(str(self.project))
+        self.assertIn("Copilot rules", ctx)
+
+
+# ═══════════════════════════════════════════════════════════════════
+# LLM client retries (v1.7.0)
+# ═══════════════════════════════════════════════════════════════════
+
+from prompt_enhancer.cli import call_llm, LLMError, benchmark_score
+import urllib.error
+import io as _io
+
+
+def _fake_response(payload):
+    class _Resp:
+        def read(self):
+            return json.dumps(payload).encode()
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+    return _Resp()
+
+
+class TestCallLLM(unittest.TestCase):
+    CONFIG = {"api_key": "k", "base_url": "https://api.test.com", "model": "m"}
+    OK = {"choices": [{"message": {"content": "enhanced!"}}]}
+
+    def test_success(self):
+        with patch("urllib.request.urlopen", return_value=_fake_response(self.OK)):
+            self.assertEqual(call_llm("hi", self.CONFIG), "enhanced!")
+
+    def _http_error(self, code, reason, body):
+        err = urllib.error.HTTPError("u", code, reason, {}, _io.BytesIO(body))
+        self.addCleanup(err.close)
+        return err
+
+    def test_retries_transient_then_succeeds(self):
+        err = self._http_error(503, "unavailable", b"busy")
+        with patch("urllib.request.urlopen",
+                   side_effect=[err, _fake_response(self.OK)]), \
+             patch("time.sleep"):
+            self.assertEqual(call_llm("hi", self.CONFIG), "enhanced!")
+
+    def test_no_retry_on_client_error(self):
+        err = self._http_error(401, "unauthorized", b"bad key")
+        with patch("urllib.request.urlopen", side_effect=err) as mock_open, \
+             patch("time.sleep"):
+            with self.assertRaises(LLMError):
+                call_llm("hi", self.CONFIG)
+            self.assertEqual(mock_open.call_count, 1)
+
+    def test_connection_error_exhausts_retries(self):
+        err = urllib.error.URLError("refused")
+        with patch("urllib.request.urlopen", side_effect=err) as mock_open, \
+             patch("time.sleep"):
+            with self.assertRaises(LLMError):
+                call_llm("hi", self.CONFIG)
+            self.assertEqual(mock_open.call_count, 3)
+
+    def test_benchmark_score_unparseable_raises_llm_error(self):
+        from prompt_enhancer import cli as cli_mod
+        with patch.object(cli_mod, "call_llm", return_value="sorry, no JSON here"):
+            with self.assertRaises(LLMError):
+                benchmark_score("text", self.CONFIG)
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Store hygiene (v1.7.0)
+# ═══════════════════════════════════════════════════════════════════
+
+class TestStoreHygiene(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp()
+        self.store_dir = Path(self.tmpdir)
+        self.store_file = self.store_dir / "store.jsonl"
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_store_file_is_owner_only(self):
+        with patch("prompt_enhancer.cli.STORE_DIR", self.store_dir), \
+             patch("prompt_enhancer.cli.STORE_FILE", self.store_file):
+            store_save("seed", "enhanced")
+        mode = self.store_file.stat().st_mode & 0o777
+        self.assertEqual(mode, 0o600)
+
+    def test_delete_survives_records_without_id(self):
+        with patch("prompt_enhancer.cli.STORE_DIR", self.store_dir), \
+             patch("prompt_enhancer.cli.STORE_FILE", self.store_file):
+            self.store_file.write_text('{"seed": "no id field"}\n')
+            self.assertFalse(store_delete("missing"))
+
+
+# ═══════════════════════════════════════════════════════════════════
+# CSV export with evolving schemas (v1.7.0)
+# ═══════════════════════════════════════════════════════════════════
+
+class TestCSVExport(unittest.TestCase):
+    def test_union_of_keys_and_nested_json(self):
+        """Records saved by different versions have different keys — export
+        must not crash and must include every column."""
+        from prompt_enhancer.cli import cmd_store
+        records = [
+            {"id": "a", "seed": "one"},
+            {"id": "b", "seed": "two", "benchmark": {"before": {"total": 10}}},
+        ]
+        args = MagicMock()
+        args.store_action = "export"
+        args.format = "csv"
+        captured = _io.StringIO()
+        with patch("prompt_enhancer.cli.store_read", return_value=records), \
+             patch("sys.stdout", captured):
+            cmd_store(args)
+        out = captured.getvalue()
+        self.assertIn("benchmark", out.splitlines()[0])
+        self.assertIn('""before""', out)  # nested dict serialized as JSON
+
+
+# ═══════════════════════════════════════════════════════════════════
+# New term primitives (v1.7.0)
+# ═══════════════════════════════════════════════════════════════════
+
+class TestTermV17(unittest.TestCase):
+    def test_relative_time(self):
+        from datetime import datetime, timedelta, timezone
+        now = datetime.now(timezone.utc)
+        recent = (now - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.assertEqual(term.relative_time(recent, now=now), "2h ago")
+        days = (now - timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.assertEqual(term.relative_time(days, now=now), "3d ago")
+        self.assertEqual(term.relative_time("garbage"), "garbage")
+        self.assertEqual(term.relative_time(""), "—")
+
+    def test_score_bar_fill_and_width(self):
+        full = term.strip_ansi(term.score_bar(5, 5, width=5, use_ascii=True))
+        self.assertEqual(full, "#####")
+        empty = term.strip_ansi(term.score_bar(0, 5, width=5, use_ascii=True))
+        self.assertEqual(empty, "-----")
+        none_bar = term.strip_ansi(term.score_bar(None, 5, width=5, use_ascii=True))
+        self.assertEqual(none_bar, "-----")
+        partial = term.strip_ansi(term.score_bar(3, 5, width=5, use_ascii=True))
+        self.assertEqual(partial, "###--")
+
+    def test_status_icon_states(self):
+        self.assertIn("✓", term.strip_ansi(term.status_icon("ok")))
+        self.assertIn("✗", term.strip_ansi(term.status_icon("fail")))
+        self.assertIn("○", term.strip_ansi(term.status_icon("skip")))
+        self.assertEqual(term.strip_ansi(term.status_icon("ok", use_ascii=True)), "OK")
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Viewer markdown styling (v1.7.0)
+# ═══════════════════════════════════════════════════════════════════
+
+from prompt_enhancer import view
+
+
+class TestViewStyling(unittest.TestCase):
+    def test_style_inline_no_color_passthrough(self):
+        with patch("prompt_enhancer.term.should_color", return_value=False):
+            self.assertEqual(view._style_inline("**bold** and `code`"),
+                             "**bold** and `code`")
+
+    def test_style_inline_applies_ansi(self):
+        with patch("prompt_enhancer.term.should_color", return_value=True):
+            out = view._style_inline("**bold** and `code`")
+        self.assertNotIn("**", out)
+        self.assertNotIn("`", out)
+        self.assertIn(term.ANSI["bold"], out)
+        self.assertIn(term.ANSI["cyan"], out)
+        self.assertEqual(term.strip_ansi(out), "bold and code")
+
+    def test_section_key_normalizes_headings(self):
+        self.assertEqual(view._section_key("1. ROLE"), "ROLE")
+        self.assertEqual(view._section_key("PITFALLS / GUARDRAILS"), "PITFALLS")
+        self.assertEqual(view._section_key("ROLE"), "ROLE")
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Agent binary discovery (v1.7.0)
+# ═══════════════════════════════════════════════════════════════════
+
+class TestFindBinaryV17(unittest.TestCase):
+    def test_uses_shutil_which_first(self):
+        with patch("prompt_enhancer.agents.shutil.which", return_value="/usr/bin/claude"):
+            self.assertEqual(_find_binary(["claude"]), "/usr/bin/claude")
+
+    def test_no_subprocess_for_lookup(self):
+        """Binary discovery must not shell out to `which` anymore."""
+        with patch("prompt_enhancer.agents.shutil.which", return_value=None), \
+             patch("prompt_enhancer.agents.subprocess.run") as mock_run:
+            _find_binary(["nonexistent_binary_xyz_123"])
+            mock_run.assert_not_called()
 
 
 if __name__ == "__main__":
