@@ -725,15 +725,17 @@ def cmd_benchmark(args):
     else:
         def _read_prompt_arg(value, flag):
             """--before/--after take a file path; inline text still works,
-            but a value that *looks* like a path and doesn't exist is almost
-            certainly a typo — die instead of scoring the filename string."""
+            but a single pathless token like 'raw.tx' or 'prompts/raw.txt'
+            is almost certainly a mistyped filename — die instead of
+            scoring the literal string. Anything with whitespace is prose.
+            """
             if not value:
                 return ""
             path = Path(value).expanduser()
             if path.exists():
                 return path.read_text()
-            looks_like_path = ("/" in value
-                               or (len(value.split()) == 1 and "." in Path(value).name))
+            looks_like_path = (len(value.split()) == 1
+                               and ("/" in value or "." in Path(value).name))
             if looks_like_path:
                 die(f"{flag}: file not found: {value}")
             return value
@@ -1158,15 +1160,17 @@ def cmd_init(args):
     ]
     if api_key:
         lines.append(f"LLM_API_KEY={api_key}")
-    # Create owner-only from the first byte — never world-readable, even
-    # briefly, since the file holds the API key.
+    # Owner-only from the first byte, even when a permissive file already
+    # exists: tighten the mode BEFORE the key is written (os.open's mode
+    # only applies at creation), so no instant leaves the key world-readable.
+    if env_file.exists():
+        try:
+            env_file.chmod(0o600)
+        except OSError:
+            pass
     fd = os.open(env_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
         f.write("\n".join(lines) + "\n")
-    try:
-        env_file.chmod(0o600)  # pre-existing files keep their old mode otherwise
-    except OSError:
-        pass
     print(f"\n  {term.status_icon('ok')} Wrote {env_file} (permissions 600)")
 
     # Connectivity check with the new values.

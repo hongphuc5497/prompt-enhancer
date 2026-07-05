@@ -1379,6 +1379,32 @@ class TestReviewFixes(unittest.TestCase):
         self.assertIn("System Prompt: X", out)
         self.assertIn("emoji wisely", out)
 
+    def test_benchmark_prompt_arg_heuristic(self):
+        """Inline prose containing slashes ('fix GET /users') must be
+        scored as text; a single mistyped path token must die."""
+        from prompt_enhancer import cli as cli_mod
+        fake_scores = {"total": 20, "verdict": "working-draft"}
+        args = argparse.Namespace(
+            enhance=None, before="fix GET /users and src/foo.py handling",
+            after=None, via=None, judge_via=None, judge_model=None,
+            json=True, project="/tmp", no_context=True)
+        buf = io.StringIO()
+        with patch.object(cli_mod, "load_config",
+                          return_value={"api_key": "k", "base_url": "https://h", "model": "m"}), \
+             patch.object(cli_mod, "benchmark_score", return_value=fake_scores), \
+             patch("prompt_enhancer.view.Spinner", _DummyCM), \
+             patch("sys.stdout", buf):
+            cli_mod.cmd_benchmark(args)
+        self.assertEqual(json.loads(buf.getvalue())["before"]["total"], 20)
+        # Single pathless token that doesn't exist → die, not silent scoring.
+        args.before = "prompts/raw.txt"
+        with patch.object(cli_mod, "load_config",
+                          return_value={"api_key": "k", "base_url": "https://h", "model": "m"}), \
+             patch.object(cli_mod, "benchmark_score", return_value=fake_scores), \
+             contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                cli_mod.cmd_benchmark(args)
+
     def test_store_list_negative_limit_shows_newest(self):
         from prompt_enhancer import cli as cli_mod
         records = [{"id": f"r{i}", "timestamp": f"2026-01-0{i+1}T00:00:00Z", "seed": "s"}
