@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-prompt-enhancer CLI — unified entry point (v1.2.0).
+prompt-enhancer CLI — unified entry point.
 
 Usage:
     pe persona "a Rust dev who likes functional style"     # 7-section persistent system prompt
@@ -9,6 +9,7 @@ Usage:
     pe benchmark --enhance "a Go backend dev"               # benchmark before/after
     pe store stats                                          # analytics
     pe doctor                                               # health check
+    pe init                                                 # interactive config setup
 
 Install:
     pip install git+https://github.com/hongphuc5497/prompt-enhancer.git
@@ -62,6 +63,10 @@ IGNORE_DIRS = {".git", "node_modules", ".venv", "venv", "env", "__pycache__",
 SENSITIVE_EXACT = {"id_rsa", "id_ed25519", "id_dsa", "id_ecdsa"}
 SENSITIVE_SUFFIXES = (".pem", ".key", ".p12", ".pfx")
 
+# Context discovery never descends deeper than this — agent configs live near
+# the root, and unbounded walks stall `pe persona` on monorepos/network mounts.
+CONTEXT_WALK_MAX_DEPTH = 6
+
 
 def load_config():
     env_file = Path.home() / ".prompt-enhancer.env"
@@ -100,25 +105,37 @@ def collect_context(project_dir, max_content=2000):
     context_parts = []
 
     # Context files (AGENTS.md, CLAUDE.md, etc.) — recursive but pruned;
-    # the shallowest match for each pattern wins.
+    # the shallowest match for each pattern wins. Hidden dirs are skipped
+    # (except .github, which holds copilot-instructions.md) so agent-tooling
+    # trees like .claude/ or .agents/ never leak nested configs into prompts.
     wanted = {Path(p).name for p in CONTEXT_PATTERNS}
     found = {}  # basename -> (depth, Path)
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d not in IGNORE_DIRS]
         depth = len(Path(dirpath).relative_to(root).parts)
+        if depth >= CONTEXT_WALK_MAX_DEPTH:
+            dirnames[:] = []
+        else:
+            dirnames[:] = [d for d in dirnames if d not in IGNORE_DIRS
+                           and (not d.startswith(".") or d == ".github")]
         for fn in filenames:
             if fn in wanted and not _is_sensitive(fn):
                 prev = found.get(fn)
                 if prev is None or depth < prev[0]:
                     found[fn] = (depth, Path(dirpath) / fn)
+        if len(found) == len(wanted) and all(d == 0 for d, _ in found.values()):
+            break  # every pattern already matched at the root — can't improve
 
     for pattern in CONTEXT_PATTERNS:  # stable, documented order
         entry = found.get(Path(pattern).name)
         if not entry:
             continue
+        # Never follow symlinks out of the project — a committed symlink named
+        # CLAUDE.md pointing at ~/.aws/credentials must not reach the LLM.
+        if entry[1].is_symlink():
+            continue
         try:
             content = entry[1].read_text()
-        except (PermissionError, OSError):
+        except (PermissionError, OSError, UnicodeDecodeError):
             continue
         if len(content) > max_content:
             content = content[:max_content] + "\n... (truncated)"
@@ -127,10 +144,10 @@ def collect_context(project_dir, max_content=2000):
     # Stack signals (package.json, Cargo.toml, etc.) — project root only.
     for signal in STACK_SIGNALS:
         path = root / signal
-        if path.exists() and not _is_sensitive(path.name):
+        if path.exists() and not path.is_symlink() and not _is_sensitive(path.name):
             try:
                 content = path.read_text()
-            except (PermissionError, OSError):
+            except (PermissionError, OSError, UnicodeDecodeError):
                 continue
             if len(content) > max_content:
                 content = content[:max_content] + "\n... (truncated)"
@@ -201,12 +218,16 @@ def call_llm(prompt, config, model=None, max_tokens=4096, temperature=0.7,
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 result = json.loads(resp.read().decode())
-            if "choices" not in result:
+            try:
+                content = result["choices"][0]["message"]["content"]
+            except (KeyError, IndexError, TypeError):
                 raise LLMError(f"Unexpected API response: {json.dumps(result)[:200]}")
-            return result["choices"][0]["message"]["content"]
+            if content is None:
+                raise LLMError(f"Unexpected API response: {json.dumps(result)[:200]}")
+            return content
         except urllib.error.HTTPError as e:
             try:
-                detail = e.read().decode()[:500]
+                detail = e.read().decode(errors="replace")[:500]
             except Exception:
                 detail = ""
             last_err = LLMError(f"API error ({e.code}): {detail}")
@@ -216,7 +237,7 @@ def call_llm(prompt, config, model=None, max_tokens=4096, temperature=0.7,
             raise last_err
         except (urllib.error.URLError, TimeoutError) as e:
             reason = getattr(e, "reason", e)
-            last_err = LLMError(f"Connection error: {reason}")
+            last_err = LLMError(f"Connection error: {reason} (check LLM_BASE_URL: {config['base_url']})")
             if attempt < retries - 1:
                 _sleep_backoff(attempt)
                 continue
@@ -247,8 +268,24 @@ def store_init():
         print("   Use 'pe store delete <id>' or 'pe store clear' to manage.", file=sys.stderr)
         print("   Use --no-store to skip saving. See README for details.", file=sys.stderr)
         print("", file=sys.stderr)
-        STORE_DIR.mkdir(parents=True, exist_ok=True)
-        marker.write_text(time.strftime("%Y-%m-%dT%H:%M:%SZ"))
+        _ensure_store_dir()
+        marker.write_text(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+
+
+def _ensure_store_dir():
+    """Create the store dir/file with owner-only permissions — records
+    contain prompt content, which may include project details. The file is
+    pre-created 0600 so an append never creates it with the looser umask
+    default."""
+    STORE_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        STORE_DIR.chmod(0o700)
+        if not STORE_FILE.exists():
+            STORE_FILE.touch(mode=0o600)
+        else:
+            STORE_FILE.chmod(0o600)
+    except OSError:
+        pass  # non-POSIX filesystems
 
 
 def store_save(seed, enhanced, agent=None, project=None, profile=None, benchmark=None,
@@ -260,7 +297,7 @@ def store_save(seed, enhanced, agent=None, project=None, profile=None, benchmark
     in `agent`; readers fall back to `agent` for old records.
     """
     import uuid
-    STORE_DIR.mkdir(parents=True, exist_ok=True)
+    _ensure_store_dir()
     record = {
         "id": str(uuid.uuid4())[:12],
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -283,26 +320,51 @@ def store_save(seed, enhanced, agent=None, project=None, profile=None, benchmark
 
 
 def store_read():
+    """All parseable records. Non-dict JSON lines (a hand-edited or corrupt
+    store) are skipped rather than crashing every store command."""
     if not STORE_FILE.exists():
         return []
     records = []
     for line in STORE_FILE.read_text().strip().splitlines():
         if line.strip():
             try:
-                records.append(json.loads(line))
+                record = json.loads(line)
             except json.JSONDecodeError:
-                pass
+                continue
+            if isinstance(record, dict):
+                records.append(record)
     return records
 
 
 def store_delete(record_id):
-    records = store_read()
-    before = len(records)
-    records = [r for r in records if r["id"] != record_id]
-    after = len(records)
-    if before == after:
+    """Delete one record by id. Operates on raw lines so unparseable lines
+    survive, and replaces the file atomically so a crash can't destroy it."""
+    if not STORE_FILE.exists():
         return False
-    STORE_FILE.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in records) + "\n")
+    kept, deleted = [], False
+    for line in STORE_FILE.read_text().splitlines():
+        if line.strip():
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                kept.append(line)
+                continue
+            if isinstance(record, dict) and record.get("id") == record_id:
+                deleted = True
+                continue
+        kept.append(line)
+    if not deleted:
+        return False
+    import tempfile
+    fd, tmp_path = tempfile.mkstemp(dir=STORE_DIR, prefix=".store-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write("\n".join(kept) + ("\n" if kept else ""))
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, STORE_FILE)
+    except OSError:
+        os.unlink(tmp_path)
+        raise
     return True
 
 
@@ -418,17 +480,24 @@ def benchmark_score(prompt_text, config, judge_via=None, judge_model=None):
     else:
         result = call_llm(judge_prompt, config, model=judge_model, temperature=0.3)
     cleaned = result.strip()
-    if cleaned.startswith("```"):
-        cleaned = cleaned.split("\n", 1)[1]
-        if cleaned.endswith("```"):
-            cleaned = cleaned[:-3]
-    # Some agent CLIs wrap output in extra prose — extract first JSON object.
+    # Judges wrap output in fences and prose in every shape imaginable —
+    # extract the outermost JSON object rather than parsing fence syntax.
     if not cleaned.startswith("{"):
         start = cleaned.find("{")
         end = cleaned.rfind("}")
         if start != -1 and end > start:
             cleaned = cleaned[start:end + 1]
-    return json.loads(cleaned)
+    elif cleaned.endswith("```"):
+        end = cleaned.rfind("}")
+        if end != -1:
+            cleaned = cleaned[:end + 1]
+    try:
+        scores = json.loads(cleaned)
+    except json.JSONDecodeError:
+        raise LLMError(f"Judge returned unparseable output (expected JSON rubric): {result.strip()[:200]}")
+    if not isinstance(scores, dict):
+        raise LLMError(f"Judge returned {type(scores).__name__} instead of a rubric object: {result.strip()[:200]}")
+    return scores
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -452,18 +521,31 @@ def cmd_persona(args):
     if via:
         # Delegate to existing agent — no API key needed
         from . import agents
-        view.log_progress(f"Delegating to {via}...")
         with view.Spinner(f"Enhancing via {via}"):
             enhanced = agents.enhance(seed, via_agent=via, workspace_context=workspace)
     else:
         config = load_config()
         if not config["api_key"]:
-            die("LLM_API_KEY not set. Use --via <agent> or set API key.")
+            die("LLM_API_KEY not set. Run 'pe init' to configure, or use --via <agent>.")
         concise = getattr(args, 'concise', False)
-        view.log_progress("Calling LLM API...")
-        with view.Spinner("Enhancing with LLM"):
+        with view.Spinner(f"Enhancing with {config['model']}"):
             enhanced = persona(seed, config, workspace, profile, concise)
     duration_ms = int((time.time() - t0) * 1000)
+
+    # Save and copy BEFORE the interactive viewer — the viewer blocks on a
+    # keypress, and a closed terminal there must not lose the enhancement.
+    if not getattr(args, 'no_store', False):
+        store_init()
+        store_save(seed, enhanced, generator=(via or "api"), project=project,
+                   profile=profile, duration_ms=duration_ms)
+        if not getattr(args, 'json', False) and not getattr(args, 'raw', False):
+            view.log_progress("Saved to store")
+
+    if getattr(args, 'copy', False):
+        if copy_to_clipboard(enhanced):
+            print("[Copied to clipboard]", file=sys.stderr)
+        else:
+            print("[Clipboard unavailable — install xclip/wl-clipboard on Linux]", file=sys.stderr)
 
     # Output: rich viewer or raw
     if getattr(args, 'json', False):
@@ -471,22 +553,7 @@ def cmd_persona(args):
     elif getattr(args, 'raw', False) or not sys.stdout.isatty():
         print(enhanced)
     else:
-        view.render_prompt(enhanced, agent=via)
-
-    # Save to store
-    if not getattr(args, 'no_store', False):
-        store_init()
-        store_save(seed, enhanced, generator=(via or "api"), project=project,
-                   profile=profile, duration_ms=duration_ms)
-        if not getattr(args, 'json', False) and not getattr(args, 'raw', False):
-            view.log_progress(f"Saved to store")
-
-    # Copy to clipboard
-    if getattr(args, 'copy', False):
-        if copy_to_clipboard(enhanced):
-            print("[Copied to clipboard]", file=sys.stderr)
-        else:
-            print("[Clipboard unavailable — install xclip/wl-clipboard on Linux]", file=sys.stderr)
+        view.render_prompt(enhanced, agent=via, duration_ms=duration_ms)
 
 
 def cmd_enhance_task(args):
@@ -504,17 +571,24 @@ def cmd_enhance_task(args):
     t0 = time.time()
     if via:
         from . import agents
-        view.log_progress(f"Delegating to {via}...")
         with view.Spinner(f"Enhancing via {via}"):
             enhanced = agents.enhance(seed, via_agent=via, workspace_context=workspace, task_mode=True)
     else:
         config = load_config()
         if not config["api_key"]:
-            die("LLM_API_KEY not set. Use --via <agent> or set API key.")
-        view.log_progress("Calling LLM API...")
-        with view.Spinner("Enhancing task with LLM"):
+            die("LLM_API_KEY not set. Run 'pe init' to configure, or use --via <agent>.")
+        with view.Spinner(f"Enhancing task with {config['model']}"):
             enhanced = enhance_task(seed, config, workspace)
     duration_ms = int((time.time() - t0) * 1000)
+
+    # Save and copy before the blocking interactive viewer (see cmd_persona).
+    if not getattr(args, 'no_store', False):
+        store_init()
+        store_save(seed, enhanced, generator=(via or "api"), project=project, duration_ms=duration_ms)
+
+    if getattr(args, 'copy', False):
+        if copy_to_clipboard(enhanced):
+            print("[Copied to clipboard]", file=sys.stderr)
 
     # Output
     if getattr(args, 'json', False):
@@ -522,25 +596,12 @@ def cmd_enhance_task(args):
     elif getattr(args, 'raw', False) or not sys.stdout.isatty():
         print(enhanced)
     else:
-        view.render_prompt(enhanced, agent=via)
-
-    # Save
-    if not getattr(args, 'no_store', False):
-        store_init()
-        store_save(seed, enhanced, generator=(via or "api"), project=project, duration_ms=duration_ms)
-
-    # Clipboard
-    if getattr(args, 'copy', False):
-        if copy_to_clipboard(enhanced):
-            print("[Copied to clipboard]", file=sys.stderr)
+        view.render_prompt(enhanced, agent=via, duration_ms=duration_ms)
 
 
 def cmd_install(args):
     """pe install — safe install with backup and diff."""
-    config = load_config()
-    if not config["api_key"]:
-        die("LLM_API_KEY not set")
-
+    via = getattr(args, 'via', None)
     seed = _get_seed(args)
     if not seed:
         die("Provide a seed. Usage: pe install 'a security reviewer' --agent claude")
@@ -549,15 +610,25 @@ def cmd_install(args):
     project = getattr(args, 'project', str(Path.cwd()))
     workspace = collect_context(project) if not getattr(args, 'no_context', False) else ""
 
+    from . import view
     t0 = time.time()
-    enhanced = persona(seed, config, workspace, profile)
+    if via:
+        from . import agents as agent_mod
+        with view.Spinner(f"Enhancing via {via}"):
+            enhanced = agent_mod.enhance(seed, via_agent=via, workspace_context=workspace)
+    else:
+        config = load_config()
+        if not config["api_key"]:
+            die("LLM_API_KEY not set. Run 'pe init' to configure, or use --via <agent>.")
+        with view.Spinner(f"Enhancing with {config['model']}"):
+            enhanced = persona(seed, config, workspace, profile)
     duration_ms = int((time.time() - t0) * 1000)
 
     if getattr(args, 'json', False):
         print(json.dumps({"status": "ok", "seed": seed[:200], "enhanced": enhanced, "agent": args.agent, "duration_ms": duration_ms}, ensure_ascii=False))
         if not getattr(args, 'no_store', False) and not getattr(args, 'dry_run', False):
             store_init()
-            store_save(seed, enhanced, args.agent, project, profile, duration_ms=duration_ms, generator="api")
+            store_save(seed, enhanced, args.agent, project, profile, duration_ms=duration_ms, generator=(via or "api"))
         return
 
     agents = list(AGENT_CONFIGS.keys()) if args.agent == "all" else [args.agent]
@@ -584,46 +655,61 @@ def cmd_install(args):
         if getattr(args, 'force', False):
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(enhanced + "\n")
-            print(f"✅ {target} ({len(enhanced)} chars) — {cfg['desc']}")
+            print(f"{term.status_icon('ok')} {target} ({len(enhanced)} chars) — {cfg['desc']}")
             continue
 
-        # Safe write: backup + overwrite
+        # Safe write: backup + overwrite. Never clobber an earlier backup —
+        # the first .bak holds the user's original, pre-pe content.
         if target.exists():
             backup = target.with_suffix(target.suffix + ".bak")
+            if backup.exists():
+                backup = target.with_suffix(
+                    target.suffix + f".{time.strftime('%Y%m%d-%H%M%S')}.bak")
             shutil.copy2(target, backup)
-            print(f"📦 Backed up to {backup}", file=sys.stderr)
+            print(f"{term.status_icon('skip')} Backed up to {backup}", file=sys.stderr)
 
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(enhanced + "\n")
-        print(f"✅ {target} ({len(enhanced)} chars) — {cfg['desc']}")
+        print(f"{term.status_icon('ok')} {target} ({len(enhanced)} chars) — {cfg['desc']}")
 
     if not getattr(args, 'no_store', False) and not getattr(args, 'dry_run', False):
         store_init()
-        store_save(seed, enhanced, args.agent, project, profile, duration_ms=duration_ms, generator="api")
+        store_save(seed, enhanced, args.agent, project, profile, duration_ms=duration_ms, generator=(via or "api"))
 
 
 def cmd_benchmark(args):
     config = load_config()
+    via = getattr(args, 'via', None)
     judge_via = getattr(args, 'judge_via', None)
     judge_model = getattr(args, 'judge_model', None)
-    # API key only required when we still need it: --enhance always uses the API
-    # for generation; scoring uses the API only if no judge_via override.
-    needs_api = bool(args.enhance) or not judge_via
+    # API key only required when we still need it: --enhance uses the API for
+    # generation unless --via delegates it; scoring uses the API only if no
+    # judge_via override.
+    needs_api = (bool(args.enhance) and not via) or not judge_via
     if needs_api and not config["api_key"]:
-        die("LLM_API_KEY not set (or pass --judge-via to score without an API key)")
+        die("LLM_API_KEY not set (pass --via/--judge-via to run without one, or run 'pe init')")
 
-    def _score(text):
-        return benchmark_score(text, config, judge_via=judge_via, judge_model=judge_model)
+    from . import view
+
+    def _score(text, label):
+        with view.Spinner(f"Scoring {label}"):
+            return benchmark_score(text, config, judge_via=judge_via, judge_model=judge_model)
 
     if args.enhance:
         seed = args.enhance
         project = getattr(args, 'project', str(Path.cwd()))
         workspace = collect_context(project) if not getattr(args, 'no_context', False) else ""
         t0 = time.time()
-        enhanced = persona(seed, config, workspace)
+        if via:
+            from . import agents as agent_mod
+            with view.Spinner(f"Enhancing via {via}"):
+                enhanced = agent_mod.enhance(seed, via_agent=via, workspace_context=workspace)
+        else:
+            with view.Spinner(f"Enhancing with {config['model']}"):
+                enhanced = persona(seed, config, workspace)
         duration_ms = int((time.time() - t0) * 1000)
-        before_scores = _score(seed)
-        after_scores = _score(enhanced)
+        before_scores = _score(seed, "BEFORE (raw seed)")
+        after_scores = _score(enhanced, "AFTER (enhanced)")
         store_init()
         store_save(
             seed, enhanced,
@@ -634,19 +720,32 @@ def cmd_benchmark(args):
             },
             duration_ms=duration_ms,
             project=project,
-            generator="api",
+            generator=(via or "api"),
         )
     else:
-        before_text = args.before or ""
-        after_text = args.after or ""
-        if before_text and Path(before_text).expanduser().exists():
-            before_text = Path(before_text).expanduser().read_text()
-        if after_text and Path(after_text).expanduser().exists():
-            after_text = Path(after_text).expanduser().read_text()
+        def _read_prompt_arg(value, flag):
+            """--before/--after take a file path; inline text still works,
+            but a single pathless token like 'raw.tx' or 'prompts/raw.txt'
+            is almost certainly a mistyped filename — die instead of
+            scoring the literal string. Anything with whitespace is prose.
+            """
+            if not value:
+                return ""
+            path = Path(value).expanduser()
+            if path.exists():
+                return path.read_text()
+            looks_like_path = (len(value.split()) == 1
+                               and ("/" in value or "." in Path(value).name))
+            if looks_like_path:
+                die(f"{flag}: file not found: {value}")
+            return value
+
+        before_text = _read_prompt_arg(args.before, "--before")
+        after_text = _read_prompt_arg(args.after, "--after")
         if not before_text and not after_text:
             die("Provide --before/--after or use --enhance")
-        before_scores = _score(before_text) if before_text else None
-        after_scores = _score(after_text) if after_text else None
+        before_scores = _score(before_text, "BEFORE") if before_text else None
+        after_scores = _score(after_text, "AFTER") if after_text else None
 
     if getattr(args, 'json', False):
         out = {}
@@ -657,38 +756,110 @@ def cmd_benchmark(args):
         print(json.dumps(out, indent=2, ensure_ascii=False))
         return
 
+    render_benchmark_report(before_scores, after_scores,
+                            judge_via=judge_via, judge_model=judge_model,
+                            generated=bool(args.enhance))
+
+
+VERDICT_COLORS = {
+    "production-ready": "green",
+    "working-draft": "yellow",
+    "needs-revision": "yellow",
+    "rewrite": "red",
+}
+
+BENCH_DIMS = [
+    ("role_clarity", "Role Clarity"), ("context_sufficiency", "Context Sufficiency"),
+    ("instruction_specificity", "Instruction Specificity"), ("format_structure", "Format Structure"),
+    ("example_quality", "Example Quality"), ("constraint_tightness", "Constraint Tightness"),
+    ("output_validation", "Output Validation"),
+]
+
+
+def _as_number(value):
+    """Coerce a judge-supplied score to a number, or None. Judges emit ints,
+    floats, numeric strings, and garbage — never trust the shape."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return value
+    if isinstance(value, str):
+        try:
+            return float(value) if "." in value else int(value)
+        except ValueError:
+            return None
+    return None
+
+
+def _dim_score(scores, key):
+    """Extract a dimension score, tolerating both {'score': N} and bare N."""
+    if not scores:
+        return None
+    value = scores.get(key)
+    if isinstance(value, dict):
+        value = value.get("score")
+    return _as_number(value)
+
+
+def render_benchmark_report(before_scores, after_scores, judge_via=None,
+                            judge_model=None, generated=False):
+    """Human-readable benchmark report: totals with meter bars, verdict
+    badges, and a per-dimension BEFORE/AFTER table."""
     width = term.terminal_width()
-    dims = [
-        ("role_clarity", "Role Clarity"), ("context_sufficiency", "Context Sufficiency"),
-        ("instruction_specificity", "Instruction Specificity"), ("format_structure", "Format Structure"),
-        ("example_quality", "Example Quality"), ("constraint_tightness", "Constraint Tightness"),
-        ("output_validation", "Output Validation"),
-    ]
+    use_ascii = os.environ.get("TERM") == "dumb"
+
+    def verdict_badge(scores):
+        verdict = str(scores.get("verdict", "?"))
+        return term.colorize(verdict, VERDICT_COLORS.get(verdict, "white"), bold=True)
+
+    def total_line(tag, scores):
+        total = _as_number(scores.get("total"))
+        bar = term.score_bar(total, max_value=35, width=14, use_ascii=use_ascii)
+        shown = f"{total:g}/35" if total is not None else "?/35"
+        return f"  {tag:<8} {shown:>6}  {bar}  {verdict_badge(scores)}"
+
     print()
     for line in term.header("pe benchmark — 7-dimension rubric", f"v{VERSION}", width):
         print(line)
     if judge_via or judge_model:
         judge_label = judge_via or (judge_model and f"model={judge_model}") or "default"
-        gen_label = "API" if args.enhance else "input"
-        print(f"  judge: {judge_label}   generator: {gen_label}")
+        gen_label = "API" if generated else "input"
+        print(term.colorize(f"  judge: {judge_label}   generator: {gen_label}", "dim"))
+    print()
     if before_scores:
-        print(f"\n  BEFORE:  {before_scores.get('total','?')}/35  ({before_scores.get('verdict','?')})")
+        print(total_line("BEFORE", before_scores))
     if after_scores:
-        print(f"  AFTER:   {after_scores.get('total','?')}/35  ({after_scores.get('verdict','?')})")
-    if before_scores and after_scores:
-        delta = after_scores.get("total", 0) - before_scores.get("total", 0)
-        pct = (delta / max(before_scores.get("total", 1), 1)) * 100
-        s = "↑" if delta > 0 else ("↓" if delta < 0 else "→")
-        print(f"  DELTA:   {s}{abs(delta)} points ({pct:+.0f}%)\n")
-    print(f"  {'Dimension':<28} {'BEFORE':>7} {'AFTER':>7} {'Δ':>5}\n  {'-'*28} {'-'*7} {'-'*7} {'-'*5}")
-    for key, label in dims:
-        b_s = before_scores.get(key, {}).get("score", "—") if before_scores else "—"
-        a_s = after_scores.get(key, {}).get("score", "—") if after_scores else "—"
-        if isinstance(b_s, int) and isinstance(a_s, int):
+        print(total_line("AFTER", after_scores))
+    b_total = _as_number(before_scores.get("total")) if before_scores else None
+    a_total = _as_number(after_scores.get("total")) if after_scores else None
+    if b_total is not None and a_total is not None:
+        delta = a_total - b_total
+        pct = (delta / max(b_total, 1)) * 100
+        arrow = "↑" if delta > 0 else ("↓" if delta < 0 else "→")
+        color = "green" if delta > 0 else ("red" if delta < 0 else "dim")
+        print(f"  {'DELTA':<8} {term.colorize(f'{arrow}{abs(delta):g} points ({pct:+.0f}%)', color, bold=True)}")
+    print()
+    bar_w = 5
+    head = f"  {'Dimension':<25} {'BEFORE':<{bar_w + 3}} {'AFTER':<{bar_w + 3}} {'Δ':>4}"
+    print(term.colorize(head, "white", bold=True))
+    print(f"  {term.rule(min(width - 4, 50), use_ascii)}")
+    for key, label in BENCH_DIMS:
+        b_s = _dim_score(before_scores, key)
+        a_s = _dim_score(after_scores, key)
+        b_cell = f"{term.score_bar(b_s, 5, bar_w, use_ascii)} {f'{b_s:g}' if b_s is not None else '—'}"
+        a_cell = f"{term.score_bar(a_s, 5, bar_w, use_ascii)} {f'{a_s:g}' if a_s is not None else '—'}"
+        if b_s is not None and a_s is not None:
             d = a_s - b_s
-            print(f"  {label:<28} {str(b_s):>7} {str(a_s):>7} {'+' + str(d) if d > 0 else str(d):>5}")
+            d_str = term.colorize(f"+{d:g}" if d > 0 else f"{d:g}",
+                                  "green" if d > 0 else ("red" if d < 0 else "dim"))
         else:
-            print(f"  {label:<28} {str(b_s):>7} {str(a_s):>7} {'—':>5}")
+            d_str = term.colorize("—", "dim")
+        print(f"  {term.pad(label, 25)} {term.pad(b_cell, bar_w + 3)} {term.pad(a_cell, bar_w + 3)} {term.pad(d_str, 4, align='right')}")
+    # Judge's one-line assessment, when present.
+    summary = (after_scores or before_scores or {}).get("summary")
+    if summary:
+        print()
+        print(term.colorize(f"  {summary}", "dim"))
     print()
     print(term.rule(width))
 
@@ -697,132 +868,326 @@ def cmd_store(args):
     action = args.store_action or "list"
     if action == "list":
         records = store_read()
-        records.sort(key=lambda r: r["timestamp"], reverse=True)
-        limit = getattr(args, 'limit', 20) or 20
+        records.sort(key=lambda r: r.get("timestamp", ""), reverse=True)
+        total_all = len(records)
+        limit = max(1, getattr(args, 'limit', 20) or 20)
         records = records[:limit]
         if getattr(args, 'json', False):
             print(json.dumps(records, indent=2, ensure_ascii=False))
             return
-        print(f"{'ID':<14} {'When':<22} {'Via':<10} {'Seed'}")
-        print("-" * 70)
+        width = term.terminal_width()
+        print()
+        for line in term.header("pe store — recent enhancements", f"v{VERSION}", width):
+            print(line)
+        if not records:
+            print(term.colorize("  No records yet. Run 'pe persona' or 'pe enhance-task' to get started.", "dim"))
+            print(term.rule(width))
+            return
+        seed_w = max(20, width - 14 - 10 - 10 - 8 - 8)
+        head = f"  {'ID':<13} {'When':<9} {'Via':<9} {'Score':<7} Seed"
+        print(term.colorize(head, "white", bold=True))
+        print(f"  {term.rule(width - 4)}")
         for r in records:
-            via = r.get('generator') or r.get('agent') or '—'
-            print(f"{r['id']:<14} {r['timestamp'][:19]:<22} {via:<10} {r['seed'][:60].replace(chr(10),' ')}")
+            rid = term.colorize(f"{(r.get('id') or '—'):<13}", "cyan")
+            when = term.colorize(f"{term.relative_time(r.get('timestamp', '')):<9}", "dim")
+            gen = f"{(r.get('generator') or r.get('agent') or 'api'):<9}"
+            bm = r.get("benchmark") or {}
+            after_total = (bm.get("after") or {}).get("total")
+            score = f"{after_total}/35" if isinstance(after_total, int) else "—"
+            score_col = "green" if isinstance(after_total, int) and after_total >= 28 else "white"
+            seed = term.truncate((r.get("seed") or "").replace("\n", " "), seed_w)
+            print(f"  {rid} {when} {gen} {term.colorize(f'{score:<7}', score_col)} {seed}")
+        print(term.rule(width))
+        print(term.footer([f"showing {len(records)} of {total_all}",
+                           "pe store show <id>", "pe store stats"]))
     elif action == "stats":
         records = store_read()
+        width = term.terminal_width()
+        print()
+        for line in term.header("pe store — analytics", f"v{VERSION}", width):
+            print(line)
         if not records:
-            print("No records.")
+            print(term.colorize("  No records yet.", "dim"))
+            print(term.rule(width))
             return
         total = len(records)
         agents = {}
         for r in records:
-            a = r.get("generator") or r.get("agent") or "—"
+            a = r.get("generator") or r.get("agent") or "api"
             agents[a] = agents.get(a, 0) + 1
         total_chars = sum(r.get("enhanced_length", 0) for r in records)
         with_bench = sum(1 for r in records if r.get("benchmark"))
-        print(f"Total enhancements:  {total}")
-        print(f"With benchmarks:     {with_bench}")
-        print(f"Total chars stored:  {total_chars:,}")
-        print(f"\nBy generator:")
-        for agent, count in sorted(agents.items(), key=lambda x: -x[1]):
-            print(f"  {agent:<12} {count:>4}")
+        durations = [r["duration_ms"] for r in records
+                     if isinstance(r.get("duration_ms"), (int, float)) and r["duration_ms"] > 0]
+        first_ts = min((r.get("timestamp", "") for r in records if r.get("timestamp")), default="")
+        rows = [
+            ("Total enhancements", f"{total}"),
+            ("With benchmarks", f"{with_bench}"),
+            ("Chars stored", f"{total_chars:,}"),
+        ]
+        if durations:
+            rows.append(("Avg duration", f"{sum(durations) / len(durations) / 1000:.1f}s"))
+        if first_ts:
+            rows.append(("First record", term.relative_time(first_ts)))
+        for label, value in rows:
+            print(f"  {term.colorize(term.pad(label, 20), 'dim')} {term.colorize(value, 'white', bold=True)}")
+        print()
+        print(term.colorize("  By generator", "white", bold=True))
+        print(term.bar_chart(sorted(agents.items(), key=lambda x: -x[1]),
+                             max_width=min(30, width - 30), value_fmt="{value}"))
+        print(term.rule(width))
     elif action == "search":
         query = args.query.lower()
         records = store_read()
-        matches = [r for r in records if query in (r.get("seed","") + r.get("enhanced","")).lower()]
+        matches = [r for r in records if query in (r.get("seed", "") + r.get("enhanced", "")).lower()]
         if getattr(args, 'json', False):
             print(json.dumps(matches, indent=2, ensure_ascii=False))
             return
+        width = term.terminal_width()
+        print()
+        for line in term.header(f"pe store — search '{args.query}'", f"{len(matches)} match(es)", width):
+            print(line)
+        if not matches:
+            print(term.colorize("  No matches.", "dim"))
+            print(term.rule(width))
+            return
         for r in matches[:10]:
-            print(f"\n{'='*60}\nID: {r['id']} | {r['timestamp'][:19]} | Via: {r.get('generator') or r.get('agent') or '—'}")
-            print(f"Seed: {r['seed'][:120]}")
+            rid = term.colorize(r.get("id", "—"), "cyan", bold=True)
+            when = term.colorize(term.relative_time(r.get("timestamp", "")), "dim")
+            gen = term.colorize(r.get("generator") or r.get("agent") or "api", "violet")
+            print(f"\n  {rid}  {when}  {gen}")
+            seed = (r.get("seed") or "").replace("\n", " ")
+            print(f"    {term.truncate(seed, width - 6)}")
+        if len(matches) > 10:
+            print(term.colorize(f"\n  … and {len(matches) - 10} more (use --json for all)", "dim"))
+        print()
+        print(term.rule(width))
     elif action == "export":
         records = store_read()
         if getattr(args, 'format', 'json') == "csv":
             import csv, io
             output = io.StringIO()
             if records:
-                w = csv.DictWriter(output, fieldnames=records[0].keys())
+                # Union of keys across all records — schemas evolved over
+                # versions, so a single record's keys aren't enough.
+                fieldnames = []
+                for r in records:
+                    for k in r:
+                        if k not in fieldnames:
+                            fieldnames.append(k)
+                w = csv.DictWriter(output, fieldnames=fieldnames)
                 w.writeheader()
-                w.writerows(records)
+                for r in records:
+                    w.writerow({k: (json.dumps(v, ensure_ascii=False)
+                                    if isinstance(v, (dict, list)) else v)
+                                for k, v in r.items()})
             print(output.getvalue())
         else:
             print(json.dumps(records, indent=2, ensure_ascii=False))
     elif action == "show":
         records = store_read()
         for r in records:
-            if r["id"] == args.id:
+            if r.get("id") == args.id:
                 print(json.dumps(r, indent=2, ensure_ascii=False))
                 return
         die(f"Record not found: {args.id}")
     elif action == "delete":
         if store_delete(args.id):
-            print(f"✅ Deleted {args.id}")
+            print(f"{term.status_icon('ok')} Deleted {args.id}")
         else:
             die(f"Record not found: {args.id}")
     elif action == "clear":
         if store_clear():
-            print("✅ Store cleared")
+            print(f"{term.status_icon('ok')} Store cleared")
     else:
         die(f"Unknown store action: {action}")
 
 
 def cmd_doctor(args):
-    """pe doctor — health check."""
+    """pe doctor — health check.
+
+    Checks are grouped and tiered: critical failures (broken Python, dead
+    LLM endpoint, no usable backend at all) exit 1; missing optional agent
+    CLIs and absent workspace configs are informational.
+    """
     config = load_config()
-    checks = []
+    sections = []       # (title, [(state, name, detail), ...])
+    critical_fail = []
 
-    # Python version
+    # ── Environment ──
+    env_checks = []
     py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
-    checks.append(("Python >= 3.12", sys.version_info >= (3, 12), py_ver))
+    py_ok = sys.version_info >= (3, 12)
+    env_checks.append(("ok" if py_ok else "fail", f"Python {py_ver}", ">= 3.12 required"))
+    if not py_ok:
+        critical_fail.append("Python version")
 
-    # Config
+    env_file = Path.home() / ".prompt-enhancer.env"
+    env_checks.append(("ok" if env_file.exists() else "skip", "Config file",
+                       str(env_file) if env_file.exists() else "not created — run 'pe init'"))
+
     api_set = bool(config["api_key"])
-    checks.append(("API key set", api_set, "LLM_API_KEY" if api_set else "not set"))
+    env_checks.append(("ok" if api_set else "skip", "API key",
+                       f"LLM_API_KEY set (model: {config['model']})" if api_set
+                       else "not set — run 'pe init' or use --via <agent>"))
 
-    # Store
-    store_exists = STORE_FILE.exists()
-    checks.append(("Store", store_exists, str(STORE_FILE) if store_exists else "no records yet"))
-
-    # Agent configs present
-    for name, cfg in AGENT_CONFIGS.items():
-        if cfg["path"]:
-            target = Path.cwd() / cfg["path"]
-            checks.append((f"Agent: {name}", target.exists(), str(target) if target.exists() else "not found in CWD"))
-
-    # LLM connectivity (only if key set)
     if api_set:
         try:
-            import urllib.request
             url = _endpoint(config['base_url'], "models")
             req = urllib.request.Request(url)
             req.add_header("Authorization", f"Bearer {config['api_key']}")
             with urllib.request.urlopen(req, timeout=10) as resp:
                 data = json.loads(resp.read().decode())
                 models = len(data.get("data", [])) if isinstance(data, dict) else "ok"
-            checks.append(("LLM connectivity", True, f"{models} models"))
+            env_checks.append(("ok", "LLM connectivity", f"{models} models at {config['base_url']}"))
+        except urllib.error.HTTPError as e:
+            if e.code in (404, 405):
+                # Provider has no /models route — not evidence the chat
+                # endpoint is broken, so informational only.
+                env_checks.append(("skip", "LLM connectivity",
+                                   f"no /models route at {config['base_url']} (HTTP {e.code}) — can't verify"))
+            else:
+                env_checks.append(("fail", "LLM connectivity", f"HTTP {e.code} from {config['base_url']}"))
+                critical_fail.append("LLM connectivity")
         except Exception as e:
-            checks.append(("LLM connectivity", False, str(e)[:60]))
+            env_checks.append(("fail", "LLM connectivity", str(e)[:60]))
+            critical_fail.append("LLM connectivity")
+    sections.append(("Environment", env_checks))
 
-    # Agent binaries (--via support)
+    # ── Store ──
+    store_exists = STORE_FILE.exists()
+    n_records = len(store_read()) if store_exists else 0
+    sections.append(("Store", [
+        ("ok" if store_exists else "skip", "History",
+         f"{STORE_FILE} ({n_records} records)" if store_exists else "no records yet"),
+    ]))
+
+    # ── Workspace configs (informational) ──
+    ws_checks = []
+    for name, cfg in AGENT_CONFIGS.items():
+        if cfg["path"]:
+            target = Path.cwd() / cfg["path"]
+            ws_checks.append(("ok" if target.exists() else "skip", name,
+                              cfg["path"] if target.exists() else "not found in CWD"))
+    sections.append(("Workspace configs (current dir)", ws_checks))
+
+    # ── Agent CLIs for --via (informational) ──
     from . import agents as agent_mod
+    via_checks = []
+    any_agent = False
     for agent, binary, status in agent_mod.get_available_agents():
-        checks.append((f"Agent: {agent}", status == "ready", binary or status))
+        ready = status == "ready"
+        any_agent = any_agent or ready
+        via_checks.append(("ok" if ready else "skip", agent, binary or "not installed"))
+    sections.append(("Agent CLIs (--via)", via_checks))
 
-    # Print
+    # No API key AND no agent CLI → the tool can't enhance anything.
+    if not api_set and not any_agent:
+        critical_fail.append("no usable backend (no API key, no agent CLI)")
+
+    # ── Print ──
     width = term.terminal_width()
     print()
     for line in term.header("pe doctor — health check", f"v{VERSION}", width):
         print(line)
-    for name, ok, detail in checks:
-        icon = "✅" if ok else "❌"
-        print(f"  {icon} {name:<22} {detail}")
+    for title, checks in sections:
+        print(f"\n  {term.colorize(title, 'white', bold=True)}")
+        for state, name, detail in checks:
+            print(f"    {term.status_icon(state)} {term.pad(name, 18)} {term.colorize(detail, 'dim')}")
+    print()
     print(term.rule(width))
+    if critical_fail:
+        print(f"  Overall: {term.status_icon('fail')} "
+              f"{term.colorize('Issues: ' + ', '.join(critical_fail), 'red', bold=True)}")
+        sys.exit(1)
+    print(f"  Overall: {term.status_icon('ok')} {term.colorize('Healthy', 'green', bold=True)}")
 
-    all_ok = all(ok for _, ok, _ in checks)
-    status = (term.colorize("Healthy", "green", bold=True) if all_ok
-              else term.colorize("Issues found", "red", bold=True))
-    print(f"  Overall: {'✅' if all_ok else '❌'} {status}")
+
+def cmd_init(args):
+    """pe init — interactive setup: write ~/.prompt-enhancer.env safely."""
+    env_file = Path.home() / ".prompt-enhancer.env"
+    if not sys.stdin.isatty():
+        die(f"pe init is interactive. To configure non-interactively, write {env_file} "
+            "with LLM_API_KEY, LLM_BASE_URL, and LLM_MODEL lines.")
+
+    width = term.terminal_width()
+    print()
+    for line in term.header("pe init — configuration", f"v{VERSION}", width):
+        print(line)
+
+    existing = {}
+    if env_file.exists():
+        for line in env_file.read_text().splitlines():
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                key, _, val = line.partition("=")
+                existing[key.strip()] = val.strip().strip('"').strip("'")
+        print(term.colorize(f"  Existing config found at {env_file} — press Enter to keep current values.", "dim"))
+    print()
+
+    def ask(label, default, secret=False):
+        shown = ("*" * 8 + default[-4:] if default and secret else default) or "none"
+        prompt_str = f"  {label} [{shown}]: "
+        if secret:
+            import getpass
+            answer = getpass.getpass(prompt_str)
+        else:
+            answer = input(prompt_str)
+        return answer.strip() or default
+
+    base_url = ask("LLM base URL", existing.get("LLM_BASE_URL", "https://api.deepseek.com"))
+    model = ask("Model", existing.get("LLM_MODEL", "deepseek-chat"))
+    api_key = ask("API key", existing.get("LLM_API_KEY", ""), secret=True)
+
+    if not api_key:
+        print(term.colorize("\n  No API key given — you can still use 'pe persona --via claude' etc.", "yellow"))
+
+    if env_file.exists():
+        backup = env_file.with_name(env_file.name + ".bak")
+        shutil.copy2(env_file, backup)
+        try:
+            # The original may predate pe init with umask-default permissions;
+            # the backup still holds the API key, so lock it down too.
+            backup.chmod(0o600)
+        except OSError:
+            pass
+        print(term.colorize(f"\n  Backed up existing config to {backup}", "dim"))
+
+    lines = [
+        "# prompt-enhancer configuration — any OpenAI-compatible endpoint works",
+        f"LLM_BASE_URL={base_url}",
+        f"LLM_MODEL={model}",
+    ]
+    if api_key:
+        lines.append(f"LLM_API_KEY={api_key}")
+    # Owner-only from the first byte, even when a permissive file already
+    # exists: tighten the mode BEFORE the key is written (os.open's mode
+    # only applies at creation), so no instant leaves the key world-readable.
+    if env_file.exists():
+        try:
+            env_file.chmod(0o600)
+        except OSError:
+            pass
+    fd = os.open(env_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write("\n".join(lines) + "\n")
+    print(f"\n  {term.status_icon('ok')} Wrote {env_file} (permissions 600)")
+
+    # Connectivity check with the new values.
+    if api_key:
+        try:
+            req = urllib.request.Request(_endpoint(base_url, "models"))
+            req.add_header("Authorization", f"Bearer {api_key}")
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                data = json.loads(resp.read().decode())
+            n = len(data.get("data", [])) if isinstance(data, dict) else "?"
+            print(f"  {term.status_icon('ok')} Connectivity OK — {n} models available")
+        except Exception as e:
+            print(f"  {term.status_icon('fail')} Connectivity check failed: {str(e)[:80]}")
+            print(term.colorize("    Config was saved anyway — fix the values and re-run 'pe init'.", "dim"))
+    print()
+    print(term.rule(width))
+    print(term.footer(["try: pe persona \"a senior Rust developer\"", "pe doctor"]))
 
 
 def cmd_lint(args):
@@ -904,11 +1269,28 @@ def copy_to_clipboard(text):
 # Main CLI
 # ═══════════════════════════════════════════════════════════════════
 
+EXAMPLES = """\
+examples:
+  pe init                                          interactive API setup
+  pe persona "a senior Rust developer"             7-section system prompt
+  pe enhance-task "fix the login bug" --copy       inline task refinement
+  pe install "a security reviewer" --agent claude  write into CLAUDE.md (with backup)
+  pe benchmark --enhance "a Go backend dev"        score before vs after
+  pe lint enhanced.md                              static checks, no API key
+  pe dashboard                                     live analytics TUI
+
+GitHub: https://github.com/hongphuc5497/prompt-enhancer"""
+
+
 def main():
     parser = argparse.ArgumentParser(
-        description=f"pe — Prompt Enhancer v{VERSION}",
-        epilog="GitHub: https://github.com/hongphuc5497/prompt-enhancer"
+        prog="pe",
+        description=f"pe — Prompt Enhancer v{VERSION}: rough ideas → production system prompts",
+        epilog=EXAMPLES,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
+    parser.add_argument("-V", "--version", action="version",
+                        version=f"prompt-enhancer {VERSION}")
     sub = parser.add_subparsers(dest="command")
 
     # persona (new name for enhance — 7-section system prompts)
@@ -984,7 +1366,10 @@ def main():
     p_store_export.add_argument("--format", choices=["json", "csv"], default="json")
 
     # doctor
-    sub.add_parser("doctor", help="Health check")
+    sub.add_parser("doctor", help="Health check (exits 1 on critical issues)")
+
+    # init — interactive config setup
+    sub.add_parser("init", help="Interactive setup: write ~/.prompt-enhancer.env")
 
     # lint — static analysis of a system prompt (no LLM)
     p_lint = sub.add_parser("lint", help="Static analysis of a system prompt (no API key needed)")
@@ -1009,40 +1394,55 @@ def main():
     args = parser.parse_args()
 
     try:
-        if args.command in ("persona", "enhance"):
-            cmd_persona(args)
-        elif args.command == "enhance-task":
-            cmd_enhance_task(args)
-        elif args.command == "install":
-            cmd_install(args)
-        elif args.command == "benchmark":
-            cmd_benchmark(args)
-        elif args.command == "store":
-            cmd_store(args)
-        elif args.command == "doctor":
-            cmd_doctor(args)
-        elif args.command == "lint":
-            cmd_lint(args)
-        elif args.command == "dashboard":
-            from . import dashboard
-            dashboard.cmd_dashboard(
-                store_path=getattr(args, 'store', None),
-                agent=args.agent,
-                since=args.since,
-                json_out=args.json,
-                ascii_mode=args.ascii,
-                show_prompts=getattr(args, 'show_prompts', False),
-                refresh=getattr(args, 'refresh', 0),
-            )
-        elif args.command == "version":
-            print(f"prompt-enhancer {VERSION}")
-        else:
-            parser.print_help()
-    except (LLMError, RuntimeError) as e:
-        die(str(e))
+        _dispatch(parser, args)
     except KeyboardInterrupt:
-        print(file=sys.stderr)
+        print("\nInterrupted.", file=sys.stderr)
         sys.exit(130)
+    except (LLMError, RuntimeError) as e:
+        # LLM failures and agent-CLI failures both surface here with a
+        # user-facing message — no traceback.
+        die(str(e))
+    except BrokenPipeError:
+        # e.g. `pe store list | head` — exit quietly like other CLI tools.
+        try:
+            sys.stdout.close()
+        except Exception:
+            pass
+        sys.exit(0)
+
+
+def _dispatch(parser, args):
+    if args.command in ("persona", "enhance"):
+        cmd_persona(args)
+    elif args.command == "enhance-task":
+        cmd_enhance_task(args)
+    elif args.command == "install":
+        cmd_install(args)
+    elif args.command == "benchmark":
+        cmd_benchmark(args)
+    elif args.command == "store":
+        cmd_store(args)
+    elif args.command == "doctor":
+        cmd_doctor(args)
+    elif args.command == "init":
+        cmd_init(args)
+    elif args.command == "lint":
+        cmd_lint(args)
+    elif args.command == "dashboard":
+        from . import dashboard
+        dashboard.cmd_dashboard(
+            store_path=getattr(args, 'store', None),
+            agent=args.agent,
+            since=args.since,
+            json_out=args.json,
+            ascii_mode=args.ascii,
+            show_prompts=getattr(args, 'show_prompts', False),
+            refresh=getattr(args, 'refresh', 0),
+        )
+    elif args.command == "version":
+        print(f"prompt-enhancer {VERSION}")
+    else:
+        parser.print_help()
 
 
 if __name__ == "__main__":

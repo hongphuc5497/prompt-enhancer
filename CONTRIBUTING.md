@@ -12,52 +12,52 @@ cd prompt-enhancer
 # Install in editable mode
 python3 -m pip install --user -e .
 
-# Configure your LLM API key
-echo 'LLM_API_KEY=sk-your-key' > ~/.prompt-enhancer.env
+# Configure your LLM API key (interactive)
+pe init
 
 # Verify
-prompt-enhancer version
+pe version
+pe doctor
 ```
 
 ## Running Tests
 
 ```bash
-# Unit tests (stdlib only, no API key needed)
-python3 -m unittest tests/test_all.py -v
+# Full suite — stdlib unittest, zero dependencies, no network
+python3 -m unittest tests.test_all -v
 
-# Check the store
-pe store list
+# Manual smoke checks
+pe lint README.md            # no API key needed
+pe store list                # check the store
 ```
 
 ## Project Structure
 
 ```
 src/prompt_enhancer/   # The distributed package (what pip / brew install)
-├── cli.py             # Unified CLI (persona, enhance-task, install, benchmark, store, dashboard, lint, doctor)
+├── cli.py             # Unified CLI (persona, enhance-task, install, benchmark, store, dashboard, lint, doctor, init)
+├── term.py            # Shared terminal primitives (ANSI, width math, charts, key input)
+├── view.py            # Rich prompt viewer + spinner
+├── dashboard.py       # Live analytics TUI
 ├── agents.py          # --via delegation to existing agent CLIs
-├── dashboard.py       # Analytics TUI
 ├── lint.py            # Static prompt analysis (no API key)
-├── term.py / view.py  # Zero-dependency terminal UI primitives
 └── __init__.py        # Package metadata + version (single source of truth)
 
-legacy/                # Frozen standalone scripts — not packaged, kept for reference
-├── prompt-enhancer.py
-├── prompt-benchmark.py
-├── prompt-install.py
-└── prompt-store.py
+tests/test_all.py      # Stdlib unittest suite
 ```
 
 ## Design Principles
 
-- **Stdlib only**: The package has zero runtime dependencies beyond Python's stdlib; the build needs only `setuptools`.
+- **Stdlib only**: Zero runtime dependencies beyond Python's stdlib — including the TUI; the build needs only `setuptools`.
 - **Auto-store**: Every enhancement is logged automatically. No `--save` flag needed.
 - **7-dimension rubric**: Benchmark scoring follows the SurePrompts Quality Rubric (Role Clarity, Context, Instructions, Format, Examples, Constraints, Validation).
+- **Degrade gracefully**: Every command must work when piped (no ANSI, no hangs) and on `TERM=dumb`.
 
 ## Pull Request Guidelines
 
 1. Keep changes small and focused — one concern per PR.
-2. Test locally: `python3 -m unittest tests/test_all.py -v` and `pe persona "test" --no-store`.
-3. The package under `src/prompt_enhancer/` is the source of truth; `legacy/` is frozen and not part of the test gate.
+2. Run the test suite: `python3 -m unittest tests.test_all`
+3. Test locally: `pe persona "test" --no-store` (or `--via claude` without an API key).
 4. Update the CHANGELOG if your change is user-facing.
 
 ## Issues

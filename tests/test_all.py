@@ -119,8 +119,13 @@ class TestStore(unittest.TestCase):
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def _patch_store(self):
-        """Patch STORE_FILE to use temp file."""
-        return patch("prompt_enhancer.cli.STORE_FILE", self.store_file)
+        """Patch BOTH store paths to the temp dir — patching only STORE_FILE
+        would let _ensure_store_dir create/chmod the developer's real
+        ~/.prompt-enhancer during the test run."""
+        stack = contextlib.ExitStack()
+        stack.enter_context(patch("prompt_enhancer.cli.STORE_DIR", Path(self.tmpdir)))
+        stack.enter_context(patch("prompt_enhancer.cli.STORE_FILE", self.store_file))
+        return stack
 
     def test_save_and_read(self):
         with self._patch_store():
@@ -522,6 +527,36 @@ class TestBlindJudge(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             run_via_agent("hi", "no-such-agent")
 
+    def test_benchmark_enhance_via_agent_needs_no_api_key(self):
+        """--enhance --via <agent> --judge-via <agent> must run keyless
+        (regression: --via used to be accepted but silently ignored)."""
+        import io
+        from prompt_enhancer import cli as cli_mod
+        fake_json = '{"total":30,"verdict":"production-ready","summary":"x"}'
+        args = MagicMock()
+        args.enhance = "a test seed"
+        args.before = None
+        args.after = None
+        args.via = "claude"
+        args.judge_via = "claude"
+        args.judge_model = None
+        args.json = True
+        args.no_context = True
+        args.project = "/tmp"
+        captured = io.StringIO()
+        with patch.object(cli_mod, "load_config",
+                          return_value={"api_key": "", "base_url": "", "model": "m"}), \
+             patch("prompt_enhancer.agents.enhance",
+                   return_value="# System Prompt: X") as mock_enhance, \
+             patch("prompt_enhancer.agents.run_via_agent", return_value=fake_json), \
+             patch.object(cli_mod, "store_init"), \
+             patch.object(cli_mod, "store_save"), \
+             patch("sys.stdout", captured):
+            cli_mod.cmd_benchmark(args)
+        mock_enhance.assert_called_once()
+        out = json.loads(captured.getvalue())
+        self.assertEqual(out["after"]["total"], 30)
+
 
 # ═══════════════════════════════════════════════════════════════════
 # Shared terminal primitives (term.py)
@@ -584,6 +619,244 @@ class TestTerm(unittest.TestCase):
     def test_copy_to_clipboard_returns_false_without_tool(self):
         with patch("prompt_enhancer.term.shutil.which", return_value=None):
             self.assertFalse(term.copy_to_clipboard("hi"))
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Context discovery pruning (v1.7.0)
+# ═══════════════════════════════════════════════════════════════════
+
+class TestContextPruning(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp()
+        self.project = Path(self.tmpdir)
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_vendor_dirs_are_pruned(self):
+        """CLAUDE.md inside node_modules must never contribute context."""
+        nested = self.project / "node_modules" / "some-dep"
+        nested.mkdir(parents=True)
+        (nested / "CLAUDE.md").write_text("# Vendored — must not leak")
+        ctx = collect_context(str(self.project))
+        self.assertNotIn("Vendored", ctx)
+
+    def test_root_file_preferred_over_nested(self):
+        sub = self.project / "packages" / "app"
+        sub.mkdir(parents=True)
+        (sub / "AGENTS.md").write_text("# Nested rules")
+        (self.project / "AGENTS.md").write_text("# Root rules")
+        ctx = collect_context(str(self.project))
+        self.assertIn("Root rules", ctx)
+        self.assertNotIn("Nested rules", ctx)
+
+    def test_nested_file_found_when_no_root(self):
+        sub = self.project / "packages"
+        sub.mkdir()
+        (sub / "CLAUDE.md").write_text("# Subdir rules")
+        ctx = collect_context(str(self.project))
+        self.assertIn("Subdir rules", ctx)
+
+    def test_copilot_nested_pattern_found_at_root(self):
+        gh = self.project / ".github"
+        gh.mkdir()
+        (gh / "copilot-instructions.md").write_text("# Copilot rules")
+        ctx = collect_context(str(self.project))
+        self.assertIn("Copilot rules", ctx)
+
+
+# ═══════════════════════════════════════════════════════════════════
+# LLM client retries (v1.7.0)
+# ═══════════════════════════════════════════════════════════════════
+
+from prompt_enhancer.cli import call_llm, LLMError, benchmark_score
+import urllib.error
+import io as _io
+
+
+def _fake_response(payload):
+    class _Resp:
+        def read(self):
+            return json.dumps(payload).encode()
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+    return _Resp()
+
+
+class TestCallLLM(unittest.TestCase):
+    CONFIG = {"api_key": "k", "base_url": "https://api.test.com", "model": "m"}
+    OK = {"choices": [{"message": {"content": "enhanced!"}}]}
+
+    def test_success(self):
+        with patch("urllib.request.urlopen", return_value=_fake_response(self.OK)):
+            self.assertEqual(call_llm("hi", self.CONFIG), "enhanced!")
+
+    def _http_error(self, code, reason, body):
+        err = urllib.error.HTTPError("u", code, reason, {}, _io.BytesIO(body))
+        self.addCleanup(err.close)
+        return err
+
+    def test_retries_transient_then_succeeds(self):
+        err = self._http_error(503, "unavailable", b"busy")
+        with patch("urllib.request.urlopen",
+                   side_effect=[err, _fake_response(self.OK)]), \
+             patch("time.sleep"):
+            self.assertEqual(call_llm("hi", self.CONFIG), "enhanced!")
+
+    def test_no_retry_on_client_error(self):
+        err = self._http_error(401, "unauthorized", b"bad key")
+        with patch("urllib.request.urlopen", side_effect=err) as mock_open, \
+             patch("time.sleep"):
+            with self.assertRaises(LLMError):
+                call_llm("hi", self.CONFIG)
+            self.assertEqual(mock_open.call_count, 1)
+
+    def test_connection_error_exhausts_retries(self):
+        err = urllib.error.URLError("refused")
+        with patch("urllib.request.urlopen", side_effect=err) as mock_open, \
+             patch("time.sleep"):
+            with self.assertRaises(LLMError):
+                call_llm("hi", self.CONFIG)
+            self.assertEqual(mock_open.call_count, 3)
+
+    def test_benchmark_score_unparseable_raises_llm_error(self):
+        from prompt_enhancer import cli as cli_mod
+        with patch.object(cli_mod, "call_llm", return_value="sorry, no JSON here"):
+            with self.assertRaises(LLMError):
+                benchmark_score("text", self.CONFIG)
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Store hygiene (v1.7.0)
+# ═══════════════════════════════════════════════════════════════════
+
+class TestStoreHygiene(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp()
+        self.store_dir = Path(self.tmpdir)
+        self.store_file = self.store_dir / "store.jsonl"
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_store_file_is_owner_only(self):
+        with patch("prompt_enhancer.cli.STORE_DIR", self.store_dir), \
+             patch("prompt_enhancer.cli.STORE_FILE", self.store_file):
+            store_save("seed", "enhanced")
+        mode = self.store_file.stat().st_mode & 0o777
+        self.assertEqual(mode, 0o600)
+
+    def test_delete_survives_records_without_id(self):
+        with patch("prompt_enhancer.cli.STORE_DIR", self.store_dir), \
+             patch("prompt_enhancer.cli.STORE_FILE", self.store_file):
+            self.store_file.write_text('{"seed": "no id field"}\n')
+            self.assertFalse(store_delete("missing"))
+
+
+# ═══════════════════════════════════════════════════════════════════
+# CSV export with evolving schemas (v1.7.0)
+# ═══════════════════════════════════════════════════════════════════
+
+class TestCSVExport(unittest.TestCase):
+    def test_union_of_keys_and_nested_json(self):
+        """Records saved by different versions have different keys — export
+        must not crash and must include every column."""
+        from prompt_enhancer.cli import cmd_store
+        records = [
+            {"id": "a", "seed": "one"},
+            {"id": "b", "seed": "two", "benchmark": {"before": {"total": 10}}},
+        ]
+        args = MagicMock()
+        args.store_action = "export"
+        args.format = "csv"
+        captured = _io.StringIO()
+        with patch("prompt_enhancer.cli.store_read", return_value=records), \
+             patch("sys.stdout", captured):
+            cmd_store(args)
+        out = captured.getvalue()
+        self.assertIn("benchmark", out.splitlines()[0])
+        self.assertIn('""before""', out)  # nested dict serialized as JSON
+
+
+# ═══════════════════════════════════════════════════════════════════
+# New term primitives (v1.7.0)
+# ═══════════════════════════════════════════════════════════════════
+
+class TestTermV17(unittest.TestCase):
+    def test_relative_time(self):
+        from datetime import datetime, timedelta, timezone
+        now = datetime.now(timezone.utc)
+        recent = (now - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.assertEqual(term.relative_time(recent, now=now), "2h ago")
+        days = (now - timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.assertEqual(term.relative_time(days, now=now), "3d ago")
+        self.assertEqual(term.relative_time("garbage"), "garbage")
+        self.assertEqual(term.relative_time(""), "—")
+
+    def test_score_bar_fill_and_width(self):
+        full = term.strip_ansi(term.score_bar(5, 5, width=5, use_ascii=True))
+        self.assertEqual(full, "#####")
+        empty = term.strip_ansi(term.score_bar(0, 5, width=5, use_ascii=True))
+        self.assertEqual(empty, "-----")
+        none_bar = term.strip_ansi(term.score_bar(None, 5, width=5, use_ascii=True))
+        self.assertEqual(none_bar, "-----")
+        partial = term.strip_ansi(term.score_bar(3, 5, width=5, use_ascii=True))
+        self.assertEqual(partial, "###--")
+
+    def test_status_icon_states(self):
+        self.assertIn("✓", term.strip_ansi(term.status_icon("ok")))
+        self.assertIn("✗", term.strip_ansi(term.status_icon("fail")))
+        self.assertIn("○", term.strip_ansi(term.status_icon("skip")))
+        self.assertEqual(term.strip_ansi(term.status_icon("ok", use_ascii=True)), "OK")
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Viewer markdown styling (v1.7.0)
+# ═══════════════════════════════════════════════════════════════════
+
+from prompt_enhancer import view
+
+
+class TestViewStyling(unittest.TestCase):
+    def test_style_inline_no_color_passthrough(self):
+        with patch("prompt_enhancer.term.should_color", return_value=False):
+            self.assertEqual(view._style_inline("**bold** and `code`"),
+                             "**bold** and `code`")
+
+    def test_style_inline_applies_ansi(self):
+        with patch("prompt_enhancer.term.should_color", return_value=True):
+            out = view._style_inline("**bold** and `code`")
+        self.assertNotIn("**", out)
+        self.assertNotIn("`", out)
+        self.assertIn(term.ANSI["bold"], out)
+        self.assertIn(term.ANSI["cyan"], out)
+        self.assertEqual(term.strip_ansi(out), "bold and code")
+
+    def test_section_key_normalizes_headings(self):
+        self.assertEqual(view._section_key("1. ROLE"), "ROLE")
+        self.assertEqual(view._section_key("PITFALLS / GUARDRAILS"), "PITFALLS")
+        self.assertEqual(view._section_key("ROLE"), "ROLE")
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Agent binary discovery (v1.7.0)
+# ═══════════════════════════════════════════════════════════════════
+
+class TestFindBinaryV17(unittest.TestCase):
+    def test_uses_shutil_which_first(self):
+        with patch("prompt_enhancer.agents.shutil.which", return_value="/usr/bin/claude"):
+            self.assertEqual(_find_binary(["claude"]), "/usr/bin/claude")
+
+    def test_no_subprocess_for_lookup(self):
+        """Binary discovery must not shell out to `which` anymore."""
+        with patch("prompt_enhancer.agents.shutil.which", return_value=None), \
+             patch("prompt_enhancer.agents.subprocess.run") as mock_run:
+            _find_binary(["nonexistent_binary_xyz_123"])
+            mock_run.assert_not_called()
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -820,6 +1093,330 @@ class TestHandlers(unittest.TestCase):
         self.assertEqual(recs[0]["agent"], "claude")       # install target
         self.assertEqual(recs[0]["generator"], "api")
         self.assertEqual(recs[0]["duration_ms"], 500)
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Agent CLI failure modes (v1.7.0 — _run_agent_cli)
+# ═══════════════════════════════════════════════════════════════════
+
+from prompt_enhancer import agents as agents_mod
+
+
+class TestRunAgentCLI(unittest.TestCase):
+    def test_failure_modes_raise_runtime_error(self):
+        """Timeouts, vanished binaries, and nonzero exits must all surface
+        as RuntimeError with a user-facing message (main() turns those into
+        a clean 'Error: ...' die) — never a raw traceback."""
+        import subprocess
+        for side_effect, needle in [
+            (subprocess.TimeoutExpired(cmd="claude", timeout=120), "timed out"),
+            (FileNotFoundError("gone"), "vanished"),
+        ]:
+            with self.subTest(effect=type(side_effect).__name__):
+                with patch("prompt_enhancer.agents.subprocess.run",
+                           side_effect=side_effect):
+                    with self.assertRaises(RuntimeError) as ctx:
+                        agents_mod._run_agent_cli(["claude", "-p", "x"], "Claude Code")
+                self.assertIn(needle, str(ctx.exception))
+        failed = MagicMock(returncode=1, stderr="boom from stderr", stdout="")
+        with patch("prompt_enhancer.agents.subprocess.run", return_value=failed):
+            with self.assertRaises(RuntimeError) as ctx:
+                agents_mod._run_agent_cli(["claude"], "Claude Code")
+        self.assertIn("boom from stderr", str(ctx.exception))
+        # Success path strips whitespace from stdout.
+        ok = MagicMock(returncode=0, stdout="  enhanced!\n", stderr="")
+        with patch("prompt_enhancer.agents.subprocess.run", return_value=ok):
+            self.assertEqual(agents_mod._run_agent_cli(["claude"], "Claude Code"),
+                             "enhanced!")
+
+
+# ═══════════════════════════════════════════════════════════════════
+# main() error paths (v1.7.0 — Ctrl-C and piped-stdout exits)
+# ═══════════════════════════════════════════════════════════════════
+
+class TestMainErrorPaths(unittest.TestCase):
+    def test_main_exit_codes_for_interrupt_and_broken_pipe(self):
+        """Ctrl-C exits 130 (POSIX convention); a broken pipe (e.g.
+        `pe store list | head`) exits 0 quietly like other CLI tools."""
+        for exc, expected_code in ((KeyboardInterrupt(), 130),
+                                   (BrokenPipeError(), 0)):
+            with self.subTest(exc=type(exc).__name__):
+                with patch("sys.argv", ["pe", "version"]), \
+                     patch.object(cli, "_dispatch", side_effect=exc), \
+                     contextlib.redirect_stdout(io.StringIO()), \
+                     contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit) as ctx:
+                        cli.main()
+                self.assertEqual(ctx.exception.code, expected_code)
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Store list rendering (v1.7.0 — malformed record tolerance)
+# ═══════════════════════════════════════════════════════════════════
+
+class TestStoreListRender(unittest.TestCase):
+    def test_list_tolerates_malformed_records(self):
+        """Records written by older versions may lack id/timestamp/seed —
+        'pe store list' must render them without crashing (regression:
+        sorting used to KeyError on a missing timestamp)."""
+        records = [
+            {"seed": "no id or timestamp"},
+            {"id": "abc123", "timestamp": "2026-01-01T00:00:00Z",
+             "seed": "good record", "benchmark": {"after": {"total": 30}}},
+        ]
+        args = argparse.Namespace(store_action="list", limit=20, json=False)
+        buf = io.StringIO()
+        with patch("prompt_enhancer.cli.store_read", return_value=records), \
+             contextlib.redirect_stdout(buf):
+            cli.cmd_store(args)
+        out = term.strip_ansi(buf.getvalue())
+        self.assertIn("abc123", out)
+        self.assertIn("30/35", out)          # benchmark score column
+        self.assertIn("no id or timestamp", out)
+        self.assertIn("showing 2 of 2", out)
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Benchmark report rendering (v1.7.0 — render_benchmark_report)
+# ═══════════════════════════════════════════════════════════════════
+
+class TestBenchmarkReport(unittest.TestCase):
+    def test_render_smoke_with_partial_scores(self):
+        """The report must render when the judge omitted dimension keys and
+        when only one side is present (`pe benchmark --after file`)."""
+        before = {"total": 10, "verdict": "rewrite",
+                  "role_clarity": {"score": 2}}
+        after = {"total": 30, "verdict": "production-ready",
+                 "role_clarity": {"score": 5}, "summary": "much improved"}
+        buf = io.StringIO()
+        with patch.dict(os.environ, {"TERM": "dumb"}), \
+             contextlib.redirect_stdout(buf):
+            cli.render_benchmark_report(before, after,
+                                        judge_via="claude", generated=True)
+        out = term.strip_ansi(buf.getvalue())
+        self.assertIn("BEFORE", out)
+        self.assertIn("AFTER", out)
+        self.assertIn("↑20 points (+200%)", out)
+        self.assertIn("much improved", out)   # judge summary line
+        self.assertIn("Role Clarity", out)
+        # One-sided render: no delta, no crash.
+        buf2 = io.StringIO()
+        with patch.dict(os.environ, {"TERM": "dumb"}), \
+             contextlib.redirect_stdout(buf2):
+            cli.render_benchmark_report(None, after)
+        out2 = term.strip_ansi(buf2.getvalue())
+        self.assertIn("AFTER", out2)
+        self.assertNotIn("DELTA", out2)  # no delta without both sides
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Doctor exit codes (v1.7.0 — critical checks exit 1)
+# ═══════════════════════════════════════════════════════════════════
+
+class TestDoctor(unittest.TestCase):
+    def _run_doctor(self, agent_ready):
+        avail = [("claude",
+                  "/usr/local/bin/claude" if agent_ready else None,
+                  "ready" if agent_ready else "not installed")]
+        buf = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch("prompt_enhancer.cli.load_config",
+                       return_value={"api_key": "", "base_url": "https://h", "model": "m"}), \
+                 patch("prompt_enhancer.cli.STORE_FILE", Path(tmp) / "store.jsonl"), \
+                 patch("prompt_enhancer.agents.get_available_agents", return_value=avail), \
+                 contextlib.redirect_stdout(buf):
+                cli.cmd_doctor(argparse.Namespace())
+        return term.strip_ansi(buf.getvalue())
+
+    def test_doctor_exit_code_reflects_backend_availability(self):
+        """No API key AND no agent CLI → nothing can enhance → exit 1.
+        A ready agent CLI alone is a usable backend → healthy, exit 0."""
+        with self.assertRaises(SystemExit) as ctx:
+            self._run_doctor(agent_ready=False)
+        self.assertEqual(ctx.exception.code, 1)
+        out = self._run_doctor(agent_ready=True)
+        self.assertIn("Healthy", out)
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Pre-landing review fixes (v1.7.0 ship pass)
+# ═══════════════════════════════════════════════════════════════════
+
+class TestReviewFixes(unittest.TestCase):
+    CONFIG = {"api_key": "k", "base_url": "https://h", "model": "m"}
+
+    def test_call_llm_missing_content_raises_llm_error(self):
+        """A well-formed envelope with no message/content must raise
+        LLMError, not KeyError (some providers return error objects)."""
+        for payload in ({"choices": []},
+                        {"choices": [{"finish_reason": "stop"}]},
+                        {"choices": [{"message": {}}]},
+                        {"choices": [{"message": {"content": None}}]}):
+            with patch("urllib.request.urlopen", return_value=_ok_response(payload)):
+                with self.assertRaises(LLMError):
+                    call_llm("p", self.CONFIG)
+
+    def test_benchmark_score_single_line_fence(self):
+        """A one-line fenced judge reply must not IndexError."""
+        from prompt_enhancer import cli as cli_mod
+        with patch.object(cli_mod, "call_llm", return_value='```json{"total": 30}```'):
+            self.assertEqual(cli_mod.benchmark_score("t", self.CONFIG)["total"], 30)
+
+    def test_benchmark_score_non_dict_raises(self):
+        from prompt_enhancer import cli as cli_mod
+        with patch.object(cli_mod, "call_llm", return_value='[1, 2, 3]'):
+            with self.assertRaises(LLMError):
+                cli_mod.benchmark_score("t", self.CONFIG)
+
+    def test_render_benchmark_report_tolerates_off_spec_judge_json(self):
+        """String totals, bare-int dimensions, and None values render
+        without crashing (judges deviate from the rubric routinely)."""
+        import io
+        before = {"total": "11", "verdict": "rewrite", "role_clarity": 2}
+        after = {"total": None, "verdict": 7, "role_clarity": {"score": "4.5"}}
+        buf = io.StringIO()
+        with patch("sys.stdout", buf):
+            cli.render_benchmark_report(before, after)
+        out = buf.getvalue()
+        self.assertIn("11/35", out)
+        self.assertIn("?/35", out)
+
+    def test_store_read_skips_non_dict_lines(self):
+        tmpdir = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, tmpdir, ignore_errors=True)
+        store = Path(tmpdir) / "store.jsonl"
+        store.write_text('42\n"just a string"\n{"id": "good", "timestamp": "2026-01-01T00:00:00Z"}\n')
+        with patch("prompt_enhancer.cli.STORE_FILE", store):
+            records = store_read()
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["id"], "good")
+
+    def test_store_delete_preserves_unparseable_lines(self):
+        """Corrupt lines survive a delete — deleting record A must never
+        silently destroy unrelated (even broken) history."""
+        tmpdir = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, tmpdir, ignore_errors=True)
+        store = Path(tmpdir) / "store.jsonl"
+        store.write_text('{"id": "keep"}\nnot json at all\n{"id": "gone"}\n')
+        with patch("prompt_enhancer.cli.STORE_DIR", Path(tmpdir)), \
+             patch("prompt_enhancer.cli.STORE_FILE", store):
+            self.assertTrue(store_delete("gone"))
+        content = store.read_text()
+        self.assertIn("not json at all", content)
+        self.assertIn('"keep"', content)
+        self.assertNotIn('"gone"', content)
+
+    def test_collect_context_skips_symlinked_files(self):
+        tmpdir = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, tmpdir, ignore_errors=True)
+        project = Path(tmpdir)
+        secret = project / "secret.txt"
+        secret.write_text("TOP SECRET CREDENTIALS")
+        (project / "CLAUDE.md").symlink_to(secret)
+        ctx = collect_context(str(project))
+        self.assertNotIn("TOP SECRET", ctx)
+
+    def test_collect_context_skips_binary_files(self):
+        tmpdir = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, tmpdir, ignore_errors=True)
+        project = Path(tmpdir)
+        (project / "CLAUDE.md").write_bytes(b"\xff\xfe\x00garbage\x00")
+        (project / "AGENTS.md").write_text("# Valid rules")
+        ctx = collect_context(str(project))
+        self.assertIn("Valid rules", ctx)
+
+    def test_collect_context_prunes_hidden_dirs_except_github(self):
+        """Agent tooling trees like .claude/ must not leak nested configs;
+        .github stays walkable for copilot-instructions.md."""
+        tmpdir = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, tmpdir, ignore_errors=True)
+        project = Path(tmpdir)
+        hidden = project / ".claude" / "skills"
+        hidden.mkdir(parents=True)
+        (hidden / "AGENTS.md").write_text("# Hidden — must not leak")
+        gh = project / ".github"
+        gh.mkdir()
+        (gh / "copilot-instructions.md").write_text("# Copilot rules")
+        ctx = collect_context(str(project))
+        self.assertNotIn("Hidden", ctx)
+        self.assertIn("Copilot rules", ctx)
+
+    def test_install_via_passes_workspace_context(self):
+        """Regression: pe install --via silently dropped --project context."""
+        from prompt_enhancer import cli as cli_mod
+        tmpdir = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, tmpdir, ignore_errors=True)
+        project = Path(tmpdir)
+        (project / "AGENTS.md").write_text("INSTALL CONVENTIONS abc")
+        args = argparse.Namespace(
+            seed="a reviewer", file=None, agent="claude", profile=None,
+            project=str(project), no_context=False, dry_run=True, force=False,
+            json=False, no_store=True, via="claude")
+        buf = io.StringIO()
+        with patch("prompt_enhancer.agents.enhance", return_value="# System Prompt: X") as m, \
+             patch("prompt_enhancer.view.Spinner", _DummyCM), \
+             patch("sys.stdout", buf):
+            cli_mod.cmd_install(args)
+        _, kwargs = m.call_args
+        self.assertIn("INSTALL CONVENTIONS abc", kwargs.get("workspace_context", ""))
+
+    def test_run_agent_cli_strips_llm_api_key_from_env(self):
+        from prompt_enhancer import agents as agents_mod
+        captured = {}
+
+        def fake_run(cmd, **kwargs):
+            captured.update(kwargs.get("env") or {})
+            return MagicMock(returncode=0, stdout="ok", stderr="")
+
+        with patch.dict(os.environ, {"LLM_API_KEY": "sk-secret"}), \
+             patch("prompt_enhancer.agents.subprocess.run", side_effect=fake_run):
+            agents_mod._run_agent_cli(["echo"], "test-agent")
+        self.assertNotIn("LLM_API_KEY", captured)
+
+    def test_strip_auggie_keeps_content_after_first_marker(self):
+        from prompt_enhancer.agents import _strip_auggie
+        out = _strip_auggie("thinking...\n🤖 # System Prompt: X\nuse 🤖 emoji wisely")
+        self.assertIn("System Prompt: X", out)
+        self.assertIn("emoji wisely", out)
+
+    def test_benchmark_prompt_arg_heuristic(self):
+        """Inline prose containing slashes ('fix GET /users') must be
+        scored as text; a single mistyped path token must die."""
+        from prompt_enhancer import cli as cli_mod
+        fake_scores = {"total": 20, "verdict": "working-draft"}
+        args = argparse.Namespace(
+            enhance=None, before="fix GET /users and src/foo.py handling",
+            after=None, via=None, judge_via=None, judge_model=None,
+            json=True, project="/tmp", no_context=True)
+        buf = io.StringIO()
+        with patch.object(cli_mod, "load_config",
+                          return_value={"api_key": "k", "base_url": "https://h", "model": "m"}), \
+             patch.object(cli_mod, "benchmark_score", return_value=fake_scores), \
+             patch("prompt_enhancer.view.Spinner", _DummyCM), \
+             patch("sys.stdout", buf):
+            cli_mod.cmd_benchmark(args)
+        self.assertEqual(json.loads(buf.getvalue())["before"]["total"], 20)
+        # Single pathless token that doesn't exist → die, not silent scoring.
+        args.before = "prompts/raw.txt"
+        with patch.object(cli_mod, "load_config",
+                          return_value={"api_key": "k", "base_url": "https://h", "model": "m"}), \
+             patch.object(cli_mod, "benchmark_score", return_value=fake_scores), \
+             contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                cli_mod.cmd_benchmark(args)
+
+    def test_store_list_negative_limit_shows_newest(self):
+        from prompt_enhancer import cli as cli_mod
+        records = [{"id": f"r{i}", "timestamp": f"2026-01-0{i+1}T00:00:00Z", "seed": "s"}
+                   for i in range(3)]
+        args = argparse.Namespace(store_action="list", limit=-5, json=True)
+        buf = io.StringIO()
+        with patch.object(cli_mod, "store_read", return_value=list(records)), \
+             patch("sys.stdout", buf):
+            cli_mod.cmd_store(args)
+        shown = json.loads(buf.getvalue())
+        self.assertEqual(len(shown), 1)  # clamped to at least 1, newest first
+        self.assertEqual(shown[0]["id"], "r2")
 
 
 if __name__ == "__main__":

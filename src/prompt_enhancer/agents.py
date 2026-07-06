@@ -15,6 +15,7 @@ import os
 import re
 import shutil
 import subprocess
+from pathlib import Path
 
 
 PERSONA_PROMPT_TEMPLATE = """Transform this rough idea into a 7-section system prompt for AI coding agents.
@@ -67,19 +68,63 @@ def _build_prompt(seed, workspace_context="", task_mode=False):
 
 
 def _strip_auggie(output):
-    """Strip Auggie's thinking/exploration prefix and ANSI escape codes."""
+    """Strip Auggie's thinking/exploration prefix and ANSI escape codes.
+
+    Split on the FIRST robot marker — the marker precedes the response, and
+    the enhanced prompt itself may legitimately contain 🤖 later on.
+    """
     if "🤖" in output:
-        output = output.split("🤖")[-1].strip()
+        output = output.split("🤖", 1)[1].strip()
     return re.sub(r'\x1b\[[0-9;]*[a-zA-Z]', '', output)
 
 
+# Directories checked in addition to PATH — covers installs whose bin dir
+# isn't exported in non-interactive shells (e.g. cron, editors).
+_EXTRA_BIN_DIRS = [
+    Path.home() / ".local" / "bin",
+    Path("/usr/local/bin"),
+    Path("/opt/homebrew/bin"),
+]
+
+
 def _find_binary(names):
-    """Find the first available binary from a list of names (resolved via PATH)."""
+    """Find the first available binary from a list of names.
+
+    PATH lookup first (shutil.which — no subprocess), then a few common
+    install locations that may be missing from a non-interactive PATH.
+    """
     for name in names:
-        path = shutil.which(name)
-        if path:
-            return path
+        found = shutil.which(name)
+        if found:
+            return found
+        for bin_dir in _EXTRA_BIN_DIRS:
+            candidate = bin_dir / name
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return str(candidate)
     return None
+
+
+def _run_agent_cli(cmd, agent_name, timeout=120, env=None):
+    """Run an agent CLI, translating every failure mode into RuntimeError
+    with a user-facing message (no tracebacks at the command layer).
+
+    LLM_API_KEY is stripped from the child environment — agent CLIs use
+    their own auth, and our key (loaded into os.environ from the env file)
+    must not leak into third-party processes.
+    """
+    child_env = {k: v for k, v in os.environ.items() if k != "LLM_API_KEY"}
+    try:
+        result = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=timeout,
+            env={**child_env, **(env or {})},
+        )
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"{agent_name} timed out after {timeout}s")
+    except FileNotFoundError:
+        raise RuntimeError(f"{agent_name} binary vanished mid-run: {cmd[0]}")
+    if result.returncode != 0:
+        raise RuntimeError(f"{agent_name} failed: {result.stderr[:200]}")
+    return result.stdout.strip()
 
 
 def enhance_via_claude(seed, config=None, workspace_context="", task_mode=False):
@@ -89,14 +134,8 @@ def enhance_via_claude(seed, config=None, workspace_context="", task_mode=False)
         raise RuntimeError("Claude Code not found. Install: npm install -g @anthropic-ai/claude-code")
 
     prompt = _build_prompt(seed, workspace_context, task_mode)
-    result = subprocess.run(
-        [binary, "-p", prompt],
-        capture_output=True, text=True, timeout=120,
-        env={**os.environ, "CLAUDE_CODE_HEADLESS": "1"}
-    )
-    if result.returncode != 0:
-        raise RuntimeError(f"Claude Code failed: {result.stderr[:200]}")
-    return result.stdout.strip()
+    return _run_agent_cli([binary, "-p", prompt], "Claude Code",
+                          env={"CLAUDE_CODE_HEADLESS": "1"})
 
 
 def enhance_via_codex(seed, config=None, workspace_context="", task_mode=False):
@@ -106,14 +145,7 @@ def enhance_via_codex(seed, config=None, workspace_context="", task_mode=False):
         raise RuntimeError("Codex not found. Install: npm install -g @openai/codex")
 
     prompt = _build_prompt(seed, workspace_context, task_mode)
-    result = subprocess.run(
-        [binary, prompt],
-        capture_output=True, text=True, timeout=120,
-        env={**os.environ}
-    )
-    if result.returncode != 0:
-        raise RuntimeError(f"Codex failed: {result.stderr[:200]}")
-    return result.stdout.strip()
+    return _run_agent_cli([binary, prompt], "Codex")
 
 
 def enhance_via_auggie(seed, config=None, workspace_context="", task_mode=False):
@@ -123,14 +155,8 @@ def enhance_via_auggie(seed, config=None, workspace_context="", task_mode=False)
         raise RuntimeError("Auggie not found. Install: npm install -g @augmentcode/auggie")
 
     prompt = _build_prompt(seed, workspace_context, task_mode)
-    result = subprocess.run(
-        [binary, "--print", prompt],
-        capture_output=True, text=True, timeout=120,
-        env={**os.environ}
-    )
-    if result.returncode != 0:
-        raise RuntimeError(f"Auggie failed: {result.stderr[:200]}")
-    return _strip_auggie(result.stdout.strip())
+    output = _run_agent_cli([binary, "--print", prompt], "Auggie")
+    return _strip_auggie(output)
 
 
 def enhance_via_opencode(seed, config=None, workspace_context="", task_mode=False):
@@ -140,14 +166,7 @@ def enhance_via_opencode(seed, config=None, workspace_context="", task_mode=Fals
         raise RuntimeError("OpenCode not found.")
 
     prompt = _build_prompt(seed, workspace_context, task_mode)
-    result = subprocess.run(
-        [binary, "--print", prompt],
-        capture_output=True, text=True, timeout=120,
-        env={**os.environ}
-    )
-    if result.returncode != 0:
-        raise RuntimeError(f"OpenCode failed: {result.stderr[:200]}")
-    return result.stdout.strip()
+    return _run_agent_cli([binary, "--print", prompt], "OpenCode")
 
 
 # Map agent names to enhancers
@@ -181,14 +200,8 @@ def run_via_agent(prompt, via_agent, timeout=180):
     binary = _find_binary([recipe["binary"]])
     if not binary:
         raise RuntimeError(f"{via_agent} not found on PATH")
-    result = subprocess.run(
-        [binary, *recipe["args"], prompt],
-        capture_output=True, text=True, timeout=timeout,
-        env={**os.environ, **recipe["env"]},
-    )
-    if result.returncode != 0:
-        raise RuntimeError(f"{via_agent} failed: {result.stderr[:200]}")
-    output = result.stdout.strip()
+    output = _run_agent_cli([binary, *recipe["args"], prompt], via_agent,
+                            timeout=timeout, env=recipe["env"])
     if via_agent == "auggie":
         output = _strip_auggie(output)
     return output

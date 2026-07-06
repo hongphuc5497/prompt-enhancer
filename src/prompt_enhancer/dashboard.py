@@ -82,9 +82,9 @@ def compute_stats(records):
     for r in records:
         record_delta = None
         bm = r.get("benchmark")
-        if bm:
-            b = bm.get("before", {}).get("total")
-            a = bm.get("after", {}).get("total")
+        if isinstance(bm, dict):
+            b = (bm.get("before") or {}).get("total")
+            a = (bm.get("after") or {}).get("total")
             if isinstance(b, int) and isinstance(a, int):
                 before_scores.append(b)
                 after_scores.append(a)
@@ -224,9 +224,9 @@ def render_dashboard(stats, use_ascii=False, show_prompts=False,
         for r in window:
             ts = r.get("timestamp", "")[:16].replace("T", " ")
             agent = (r.get("generator") or r.get("agent") or "—")[:10]
-            bm = r.get("benchmark") or {}
-            b = bm.get("before", {}).get("total", "?")
-            a = bm.get("after", {}).get("total", "?")
+            bm = r.get("benchmark") if isinstance(r.get("benchmark"), dict) else {}
+            b = (bm.get("before") or {}).get("total", "?")
+            a = (bm.get("after") or {}).get("total", "?")
             scores = f"{b}→{a}/35" if isinstance(b, int) else "—"
             delta = a - b if isinstance(b, int) and isinstance(a, int) else "—"
             d_str = f"+{delta}" if isinstance(delta, int) and delta > 0 else str(delta)

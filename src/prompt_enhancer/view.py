@@ -7,6 +7,7 @@ display-width primitives come from term.py so styling stays consistent
 across the CLI.
 """
 
+import re
 import sys
 import time
 import signal
@@ -68,10 +69,17 @@ def render_prompt(markdown_text, agent=None, duration_ms=None):
     # Parse sections
     current_section = None
     section_lines = []
-    in_list = False
+    saw_section = False
 
     for line in lines:
         stripped = line.strip()
+
+        # Document title: "# System Prompt: <Role>" — render as a banner.
+        if stripped.startswith("# ") and current_section is None:
+            title = stripped[2:].strip()
+            print(f"  {c(title, 'white', bold=True)}")
+            print()
+            continue
 
         # Detect section headers: ## ROLE, ## CONTEXT, etc.
         if stripped.startswith("## "):
@@ -82,9 +90,10 @@ def render_prompt(markdown_text, agent=None, duration_ms=None):
 
             section_name = stripped[3:].strip().upper()
             current_section = section_name
+            saw_section = True
 
             # Print section header
-            color = SECTION_COLORS.get(section_name.split("/")[0].strip(), "white")
+            color = SECTION_COLORS.get(_section_key(section_name), "white")
             print(f"  {c('▸ ' + section_name, color, bold=True)}")
             print(f"  {c(BOX['h'] * (width - 4), 'dim')}")
             continue
@@ -97,6 +106,13 @@ def render_prompt(markdown_text, agent=None, duration_ms=None):
     if current_section and section_lines:
         _flush_section(current_section, section_lines, width)
 
+    # No "## " sections at all (agent output that ignores markdown headers):
+    # render the raw text rather than silently dropping the whole document.
+    if not saw_section:
+        for line in lines:
+            if not line.strip().startswith("# "):
+                print(f"  {c(_style_inline(line), 'white')}")
+
     # Footer — only advertise keys the viewer actually handles.
     print()
     print(c(BOX["h"] * width, "dim"))
@@ -108,32 +124,74 @@ def render_prompt(markdown_text, agent=None, duration_ms=None):
         _interactive_loop(markdown_text)
 
 
+def _section_key(section_name):
+    """Normalize an LLM-generated heading to a SECTION_COLORS key.
+
+    Handles numbering and separators: '1. ROLE', 'ROLE / IDENTITY',
+    'PITFALLS & GUARDRAILS' all resolve to their canonical color.
+    """
+    cleaned = re.sub(r"^[\d.)\s]+", "", section_name).strip()
+    head = re.split(r"[/&(—-]", cleaned)[0].strip()
+    if head in SECTION_COLORS:
+        return head
+    for key in SECTION_COLORS:
+        if key in cleaned:
+            return key
+    return head
+
+
+_BOLD_RE = re.compile(r"\*\*(.+?)\*\*")
+_CODE_RE = re.compile(r"`([^`]+)`")
+
+
+def _style_inline(text, base_color="white"):
+    """Apply inline markdown styling: **bold** and `code` spans.
+
+    Applied after wrapping, so display-width math never sees ANSI codes
+    that it would have to strip.
+    """
+    if not term.should_color():
+        return text
+    reset = term.ANSI["reset"] + term.ANSI.get(base_color, "")
+    text = _BOLD_RE.sub(lambda m: f"{term.ANSI['bold']}{m.group(1)}{reset}", text)
+    text = _CODE_RE.sub(lambda m: f"{term.ANSI['cyan']}{m.group(1)}{reset}", text)
+    return text
+
+
 def _flush_section(section_name, lines, width):
     """Print a section's content with proper formatting."""
+    in_code = False
     for line in lines:
         stripped = line.strip()
+
+        # Fenced code blocks: render verbatim, dimmed, no wrapping.
+        if stripped.startswith("```"):
+            in_code = not in_code
+            continue
+        if in_code:
+            print(f"      {c(term.truncate(line, width - 8), 'gray')}")
+            continue
+
         if not stripped:
             print()
             continue
 
-        # Bullet points
-        if stripped.startswith("- ") or stripped.startswith("* "):
-            bullet = stripped[2:]
-            # Wrap long lines
-            wrapped = _wrap_text(f"  • {bullet}", width - 4)
-            for w in wrapped:
-                print(f"  {c(w, 'white')}")
-        # Code blocks
-        elif stripped.startswith("```"):
-            continue  # skip fence markers, code is handled by indentation
+        # Bullet points (-, *, or numbered "1.")
+        m = re.match(r"^(?:[-*]|\d+[.)])\s+(.*)$", stripped)
+        if m:
+            marker = "•" if stripped[0] in "-*" else stripped.split(None, 1)[0]
+            wrapped = _wrap_text(f"{marker} {m.group(1)}", width - 6)
+            for i, w in enumerate(wrapped):
+                indent = "    " if i == 0 else "      "
+                print(f"{indent}{c(_style_inline(w), 'white')}")
         # Continuation lines (indented)
         elif line.startswith("  ") or line.startswith("\t"):
-            print(f"  {c(line, 'dim')}")
+            print(f"  {c(_style_inline(line, 'dim'), 'dim')}")
         # Regular text
         else:
             wrapped = _wrap_text(stripped, width - 6)
             for w in wrapped:
-                print(f"    {c(w, 'white')}")
+                print(f"    {c(_style_inline(w), 'white')}")
 
 
 def _wrap_text(text, max_width):
@@ -211,7 +269,7 @@ class Spinner:
             self._thread.start()
         return self
 
-    def __exit__(self, *args):
+    def __exit__(self, exc_type, exc, tb):
         self._running = False
         if self._thread:
             self._thread.join(timeout=0.5)
@@ -219,7 +277,8 @@ class Spinner:
         if self.stream.isatty():
             self._restore_signal_handlers()
             self.stream.write("\r\033[K")  # clear spinner line
-            self.stream.write(f"{c('✔', 'green')} {self.message}  {c(f'({elapsed:.1f}s)', 'dim')}\n")
+            icon = c("✔", "green") if exc_type is None else c("✖", "red")
+            self.stream.write(f"{icon} {self.message}  {c(f'({elapsed:.1f}s)', 'dim')}\n")
             term.show_cursor(self.stream)
             self.stream.flush()
 

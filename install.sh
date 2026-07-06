@@ -4,48 +4,47 @@
 
 set -e
 
-BIN_DIR="${HOME}/.local/bin"
-REPO="https://github.com/hongphuc5497/prompt-enhancer.git"
-INSTALL_DIR="${HOME}/.prompt-enhancer/repo"
+PYPI_PACKAGE="prompt-enhancer-cli"
+REPO="git+https://github.com/hongphuc5497/prompt-enhancer.git"
 
 echo "📦 Installing Prompt Enhancer..."
 
-# Create bin directory
-mkdir -p "${BIN_DIR}"
+# Prefer newest stable interpreter (>= 3.12 required).
+# The `|| true` keeps `set -e` from killing the script before the friendly
+# error below when no python3 exists at all.
+PYTHON="${PYTHON3:-$(command -v python3.14 || command -v python3.13 || command -v python3.12 || command -v python3 || true)}"
+if [ -z "${PYTHON}" ]; then
+    echo "❌ Python 3.12+ not found. Install Python first." >&2
+    exit 1
+fi
+if ! "${PYTHON}" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 12) else 1)'; then
+    echo "❌ ${PYTHON} is older than 3.12. Install Python 3.12+ first." >&2
+    exit 1
+fi
+echo "  Using Python: ${PYTHON}"
 
-# Clone/update repo
-if [ -d "${INSTALL_DIR}" ]; then
-    echo "  Updating existing install..."
-    git -C "${INSTALL_DIR}" pull --rebase origin main 2>/dev/null || true
-else
-    echo "  Cloning repo..."
-    git clone "${REPO}" "${INSTALL_DIR}" 2>/dev/null
+# PyPI first, git as fallback (e.g. for unreleased main)
+if ! "${PYTHON}" -m pip install --user --upgrade --quiet "${PYPI_PACKAGE}" \
+    && ! "${PYTHON}" -m pip install --user --upgrade --quiet "${REPO}"; then
+    echo "" >&2
+    echo "❌ pip install failed. On Debian/Ubuntu/Homebrew Python (PEP 668," >&2
+    echo "   'externally-managed-environment'), install with pipx instead:" >&2
+    echo "       pipx install ${PYPI_PACKAGE}" >&2
+    exit 1
 fi
 
-# Install via pip (user install, no venv needed) — prefer newest stable interpreter
-PYTHON="${PYTHON3:-$(which python3.14 2>/dev/null || which python3.13 2>/dev/null || which python3.12 2>/dev/null || which python3)}"
-echo "  Using Python: ${PYTHON}"
-"${PYTHON}" -m pip install --user --quiet "${INSTALL_DIR}" 2>/dev/null || {
-    echo "  pip install failed, falling back to symlink..."
-    # Fallback: symlink the CLI directly (stdlib only, pip not strictly needed)
-    ln -sf "${INSTALL_DIR}/src/prompt_enhancer/cli.py" "${BIN_DIR}/prompt-enhancer"
-    chmod +x "${BIN_DIR}/prompt-enhancer"
-}
-
-# Add to PATH if needed
+# Warn if the user-scripts dir is not on PATH
+USER_BIN="$("${PYTHON}" -c 'import site, os; print(os.path.join(site.USER_BASE, "bin"))')"
 case ":${PATH}:" in
-    *:"${BIN_DIR}":*) ;;
+    *:"${USER_BIN}":*) ;;
     *)
-        SHELL_RC="${HOME}/.zshrc"
-        if [ -f "${HOME}/.bashrc" ]; then SHELL_RC="${HOME}/.bashrc"; fi
-        echo "export PATH=\"${BIN_DIR}:\$PATH\"" >> "${SHELL_RC}"
-        echo "  Added ${BIN_DIR} to PATH in ${SHELL_RC}"
+        echo ""
+        echo "⚠️  ${USER_BIN} is not on your PATH. Add this to your shell rc:"
+        echo "    export PATH=\"${USER_BIN}:\$PATH\""
         ;;
 esac
 
 echo ""
 echo "✅ Prompt Enhancer installed!"
-echo "   Run: prompt-enhancer enhance \"a Rust dev who likes functional style\""
-echo ""
-echo "   Set up your API key:"
-echo "   echo 'LLM_API_KEY=*** > ~/.prompt-enhancer.env"
+echo "   Set up your API key:   pe init"
+echo "   Then try:              pe persona \"a Rust dev who likes functional style\""
